@@ -25,6 +25,9 @@ module sys_top
 	input         FPGA_CLK1_50,
 	input         FPGA_CLK2_50,
 	input         FPGA_CLK3_50,
+`ifdef MISTER_CHAMELEON96
+	output        clk_50m,
+`endif
 
 	//////////// HDMI //////////
 	output        HDMI_I2C_SCL,
@@ -55,6 +58,25 @@ module sys_top
 	output  [1:0] SDRAM_BA,
 	output        SDRAM_CLK,
 	output        SDRAM_CKE,
+
+`ifdef PSRAM_CHAMELEON96
+	//////////// PSRAM ///////////
+	output        PSRAM_SCLK,
+	output        PSRAM_CE_N,
+	output  [3:0] PSRAM_SIO_OUT,
+	output  [3:0] PSRAM_SIO_OE,
+	input   [3:0] PSRAM_SIO_IN,
+
+	output        PSRAM2_SCLK,
+	output        PSRAM2_CE_N,
+	output  [3:0] PSRAM2_SIO_OUT,
+	output  [3:0] PSRAM2_SIO_OE,
+	input   [3:0] PSRAM2_SIO_IN,
+`endif
+
+`ifdef PWM_CHAMELEON96
+    output FAN_PWM,
+`endif
 
 `ifdef MISTER_DUAL_SDRAM
 	////////// SDR #2 //////////
@@ -127,6 +149,11 @@ module sys_top
 //////////////////////  Secondary SD  ///////////////////////////////////
 wire SD_CS, SD_CLK, SD_MOSI, SD_MISO, SD_CD;
 
+`ifdef MISTER_CHAMELEON96
+	// No secondary SD slot: report "no card".
+	assign SD_CD       = 1'b1;
+	assign SD_MISO     = 1'b1;
+`else
 `ifndef MISTER_DUAL_SDRAM
 	wire   sd_cd       = SDCD_SPDIF & ~SW[2]; // SW[2]=ON workaround for faulty boards without SD card detect pin.
 	assign SD_CD       = mcp_en ? mcp_sdcd : sd_cd;
@@ -142,6 +169,7 @@ wire SD_CS, SD_CLK, SD_MOSI, SD_MISO, SD_CD;
 	assign SD_SPI_CLK  = mcp_sdcd ? 1'bZ : SD_CLK;
 	assign SD_SPI_MOSI = mcp_sdcd ? 1'bZ : SD_MOSI;
 `endif
+`endif
 
 //////////////////////  LEDs/Buttons  ///////////////////////////////////
 
@@ -153,13 +181,26 @@ wire led_d =  led_disk[1]  ? ~led_disk[0]  : ~(led_disk[0] | gp_out[29]);
 wire led_u = ~led_user;
 wire led_locked;
 
+`ifdef MISTER_CHAMELEON96
+// Bits 1/3 carry the two RF LEDs (yellow=video-active, blue=always-on) as
+// active-high like the other bits, so UIO_LEDS can still override them.
+assign LED = (led_overtake & led_state) | (~led_overtake & {1'b0, led_locked, 1'b0, ~led_p, 1'b1, ~led_d, HDMI_TX_DE, ~led_u});
+`else
 //LEDs on de10-nano board
 assign LED = (led_overtake & led_state) | (~led_overtake & {1'b0,led_locked,1'b0, ~led_p, 1'b0, ~led_d, 1'b0, ~led_u});
+`endif
 
 wire [2:0] mcp_btn;
 wire       mcp_sdcd;
 wire       mcp_en;
 wire       mcp_mode;
+
+`ifdef MISTER_CHAMELEON96
+assign mcp_btn  = 3'b000;
+assign mcp_sdcd = 1'b1;
+assign mcp_en   = 1'b0;
+assign mcp_mode = 1'b0;
+`else
 mcp23009 mcp23009
 (
 	.clk(FPGA_CLK2_50),
@@ -173,6 +214,7 @@ mcp23009 mcp23009
 	.scl(IO_SCL),
 	.sda(IO_SDA)
 );
+`endif
 
 wire io_dig = mcp_en ? mcp_mode : SW[3];
 
@@ -262,6 +304,59 @@ always @(posedge clk_sys) begin
 	end
 end
 
+`ifdef PWM_CHAMELEON96
+// HPS fan PWM control: UIO_SET_FANPWM (0x47) is followed by one 16-bit word:
+// [15:8] = frequency in Hz, [7:0] = duty percent. hps_io.sv ignores the
+// unknown command, so this decoder can live entirely in sys_top.
+localparam [15:0] UIO_SET_FANPWM = 16'h0047;
+
+reg [7:0] fan_freq_sys = 8'd50;
+reg [7:0] fan_duty_sys = 8'd50;
+reg [3:0] uio_word_cnt = 4'd0;
+reg       fan_pwm_cmd  = 1'b0;
+
+always @(posedge clk_sys) begin
+	if(~io_uio) begin
+		uio_word_cnt <= 4'd0;
+		fan_pwm_cmd  <= 1'b0;
+	end
+	else if(io_strobe) begin
+		if(uio_word_cnt == 4'd0) begin
+			fan_pwm_cmd  <= (io_din == UIO_SET_FANPWM);
+			uio_word_cnt <= 4'd1;
+		end
+		else begin
+			if((uio_word_cnt == 4'd1) && fan_pwm_cmd) begin
+				fan_freq_sys <= io_din[15:8];
+				fan_duty_sys <= io_din[7:0];
+			end
+			fan_pwm_cmd <= 1'b0;
+			if(~&uio_word_cnt) uio_word_cnt <= uio_word_cnt + 1'd1;
+		end
+	end
+end
+
+wire [7:0] fan_freq_req = (fan_freq_sys < 8'd10)  ? 8'd10  :
+                          (fan_freq_sys > 8'd100) ? 8'd100 : fan_freq_sys;
+wire [7:0] fan_duty_req = (fan_duty_sys < 8'd10)  ? 8'd10  :
+                          (fan_duty_sys > 8'd90)  ? 8'd90  : fan_duty_sys;
+
+reg [7:0] fan_freq_sync1 = 8'd50;
+reg [7:0] fan_freq_sync2 = 8'd50;
+reg [7:0] fan_duty_sync1 = 8'd50;
+reg [7:0] fan_duty_sync2 = 8'd50;
+
+always @(posedge FPGA_CLK2_50) begin
+	fan_freq_sync1 <= fan_freq_req;
+	fan_freq_sync2 <= fan_freq_sync1;
+	fan_duty_sync1 <= fan_duty_req;
+	fan_duty_sync2 <= fan_duty_sync1;
+end
+
+wire [7:0] fan_freq = fan_freq_sync2;
+wire [7:0] fan_duty = fan_duty_sync2;
+`endif
+
 reg [31:0] gp_outr;
 always @(posedge clk_sys) begin
 	reg [31:0] gp_outd;
@@ -283,7 +378,6 @@ cyclonev_hps_interface_mpu_general_purpose h2f_gp
 	.gp_in({~gp_out[31] ? core_magic : gp_in}),
 	.gp_out(gp_out)
 );
-
 
 reg [15:0] cfg;
 reg        cfg_set      = 0;
@@ -596,6 +690,71 @@ always @(posedge FPGA_CLK2_50) begin
 	resetd2 <= resetd;
 end
 
+`ifdef PWM_CHAMELEON96
+///////////////////////////  FAN PWM  ///////////////////////////////////
+
+// 50 MHz / 50 = 1 MHz tick. Supported periods are whole microseconds for
+// 10..100 Hz in 10 Hz steps; 30/60/70/90 Hz are integer-rounded.
+// The frequency/duty decode and duty-count multiply are pipelined so the
+// configuration path does not become a wide combinational path into pwm_reg.
+reg pwm_reg = 1'b0;
+reg [5:0] pwm_tick_div = 6'd0;
+reg [16:0] pwm_count = 17'd0;
+
+reg [16:0] pwm_period = 17'd20000;
+reg [16:0] pwm_tenth  = 17'd2000;
+reg [3:0]  pwm_duty_steps = 4'd5;
+reg [16:0] pwm_duty_count = 17'd10000;
+
+always @(posedge FPGA_CLK2_50) begin
+	case(fan_freq)
+		8'd10:  begin pwm_period <= 17'd100000; pwm_tenth <= 17'd10000; end
+		8'd20:  begin pwm_period <= 17'd50000;  pwm_tenth <= 17'd5000;  end
+		8'd30:  begin pwm_period <= 17'd33333;  pwm_tenth <= 17'd3333;  end
+		8'd40:  begin pwm_period <= 17'd25000;  pwm_tenth <= 17'd2500;  end
+		8'd50:  begin pwm_period <= 17'd20000;  pwm_tenth <= 17'd2000;  end
+		8'd60:  begin pwm_period <= 17'd16667;  pwm_tenth <= 17'd1666;  end
+		8'd70:  begin pwm_period <= 17'd14286;  pwm_tenth <= 17'd1428;  end
+		8'd80:  begin pwm_period <= 17'd12500;  pwm_tenth <= 17'd1250;  end
+		8'd90:  begin pwm_period <= 17'd11111;  pwm_tenth <= 17'd1111;  end
+		8'd100: begin pwm_period <= 17'd10000;  pwm_tenth <= 17'd1000;  end
+		default: begin pwm_period <= 17'd20000;  pwm_tenth <= 17'd2000;  end
+	endcase
+
+	// fan_duty is configured in 10% steps (10..90); avoid a runtime divider.
+	case(fan_duty)
+		8'd10:  pwm_duty_steps <= 4'd1;
+		8'd20:  pwm_duty_steps <= 4'd2;
+		8'd30:  pwm_duty_steps <= 4'd3;
+		8'd40:  pwm_duty_steps <= 4'd4;
+		8'd50:  pwm_duty_steps <= 4'd5;
+		8'd60:  pwm_duty_steps <= 4'd6;
+		8'd70:  pwm_duty_steps <= 4'd7;
+		8'd80:  pwm_duty_steps <= 4'd8;
+		8'd90:  pwm_duty_steps <= 4'd9;
+		default: pwm_duty_steps <= 4'd5;
+	endcase
+
+	pwm_duty_count <= pwm_tenth * pwm_duty_steps;
+end
+
+wire pwm_tick = (pwm_tick_div == 6'd49);
+
+always @(posedge FPGA_CLK2_50) begin
+	if(pwm_tick) begin
+		pwm_tick_div <= 6'd0;
+		if(pwm_count >= pwm_period) pwm_count <= 17'd0;
+		else pwm_count <= pwm_count + 1'd1;
+		pwm_reg <= (pwm_count < pwm_duty_count);
+	end
+	else begin
+		pwm_tick_div <= pwm_tick_div + 1'd1;
+	end
+end
+
+assign FAN_PWM = pwm_reg;
+`endif
+
 ////////////////////  SYSTEM MEMORY & SCALER  /////////////////////////
 
 wire reset;
@@ -607,6 +766,9 @@ sysmem_lite sysmem
 	.reset_core_req(reset_req),
 	.reset_out(reset),
 	.clock(clk_100m),
+`ifdef MISTER_CHAMELEON96
+	.clk_50m(clk_50m),
+`endif
 
 	//DE10-nano has no reset signal on GPIO, so core has to emulate cold reset button.
 	.reset_hps_cold_req(btn_r),
@@ -692,7 +854,6 @@ ddr_svc ddr_svc
 
 wire clk_pal = clk_audio;
 
-
 wire  [27:0] vbuf_address;
 wire   [7:0] vbuf_burstcount;
 wire         vbuf_waitrequest;
@@ -713,7 +874,11 @@ wire         bob_deint;
 
 	ascal 
 	#(
+`ifdef MISTER_CHAMELEON96
+		.RAMBASE(32'h1E800000), // top of the 256 MiB no-map window
+`else
 		.RAMBASE(32'h20000000),
+`endif
 	`ifdef MISTER_SMALL_VBUF
 		.RAMSIZE(32'h00200000),
 	`else
@@ -1035,7 +1200,6 @@ always @(posedge clk_pal) begin
 	if(~old_vs2 & old_vs1 & ~FB_FMT[2] & FB_FMT[1] & FB_FMT[0] & FB_EN) pal_req <= ~pal_req;
 end
 
-
 /////////////////////////  HDMI output  /////////////////////////////////
 `ifndef MISTER_DEBUG_NOHDMI
 	wire hdmi_clk_out;
@@ -1180,7 +1344,12 @@ cyclonev_hps_interface_peripheral_i2c hdmi_i2c
 	wire [23:0] hdmi_data_osd;
 	wire        hdmi_de_osd, hdmi_vs_osd, hdmi_hs_osd;
 
-	osd hdmi_osd
+	osd #(
+	`ifdef MISTER_CHAMELEON96
+		.OSD_COLOR(1)
+	`endif
+	) hdmi_osd
+
 	(
 		.clk_sys(clk_sys),
 
@@ -1556,14 +1725,12 @@ end
 
 /////////////////////////  Audio output  ////////////////////////////////
 
+`ifndef MISTER_CHAMELEON96
 assign SDCD_SPDIF = (mcp_en & ~spdif) ? 1'b0 : 1'bZ;
+`endif
 
 `ifndef MISTER_DUAL_SDRAM
 	wire analog_l, analog_r;
-
-	assign AUDIO_SPDIF = av_dis ? 1'bZ : (SW[0] | mcp_en) ? HDMI_LRCLK : spdif;
-	assign AUDIO_R     = av_dis ? 1'bZ : (SW[0] | mcp_en) ? HDMI_I2S   : analog_r;
-	assign AUDIO_L     = av_dis ? 1'bZ : (SW[0] | mcp_en) ? HDMI_SCLK  : analog_l;
 `endif
 
 assign HDMI_MCLK = clk_audio;
@@ -1615,6 +1782,26 @@ audio_out audio_out
 	.spdif(spdif)
 );
 
+`ifdef MISTER_CHAMELEON96
+	// Chameleon96: direct combinational output
+	assign AUDIO_SPDIF = av_dis ? 1'bZ : (SW[0] | mcp_en) ? HDMI_LRCLK : spdif;
+	assign AUDIO_R     = av_dis ? 1'bZ : (SW[0] | mcp_en) ? HDMI_I2S   : analog_r;
+	assign AUDIO_L     = av_dis ? 1'bZ : (SW[0] | mcp_en) ? HDMI_SCLK  : analog_l;
+`else
+`ifndef MISTER_DUAL_SDRAM
+	// Dual SDRAM
+	reg aud_spdif_q, aud_r_q, aud_l_q;
+	always @(posedge clk_audio) begin
+		aud_spdif_q <= (SW[0] | mcp_en) ? HDMI_LRCLK : spdif;
+		aud_r_q     <= (SW[0] | mcp_en) ? HDMI_I2S   : analog_r;
+		aud_l_q     <= (SW[0] | mcp_en) ? HDMI_SCLK  : analog_l;
+	end
+
+	assign AUDIO_SPDIF = av_dis ? 1'bZ : aud_spdif_q;
+	assign AUDIO_R     = av_dis ? 1'bZ : aud_r_q;
+	assign AUDIO_L     = av_dis ? 1'bZ : aud_l_q;
+`endif
+`endif
 
 `ifndef MISTER_DISABLE_ALSA
 	wire aspi_sck,aspi_mosi,aspi_ss,aspi_miso;
@@ -1658,6 +1845,10 @@ audio_out audio_out
 
 ////////////////  User I/O (USB 3.0 connector) /////////////////////////
 
+`ifdef MISTER_CHAMELEON96
+// No user port: every line idles high, as with the DE10-nano pull-ups.
+assign user_in = 7'b1111111;
+`else
 assign USER_IO[0] =                       !user_out[0]  ? 1'b0 : 1'bZ;
 assign USER_IO[1] =                       !user_out[1]  ? 1'b0 : 1'bZ;
 assign USER_IO[2] = !(SW[1] ? HDMI_I2S   : user_out[2]) ? 1'b0 : 1'bZ;
@@ -1673,7 +1864,7 @@ assign user_in[3] =         USER_IO[3];
 assign user_in[4] = SW[1] | USER_IO[4];
 assign user_in[5] = SW[1] | USER_IO[5];
 assign user_in[6] =         USER_IO[6];
-
+`endif
 
 ///////////////////  User module connection ////////////////////////////
 
@@ -1734,7 +1925,6 @@ wire [11:0] fb_height;
 wire [31:0] fb_base;
 wire [13:0] fb_stride;
 
-
 `ifdef MISTER_FB
 	`ifdef MISTER_FB_PALETTE
 		wire        fb_pal_clk;
@@ -1756,6 +1946,10 @@ wire [13:0] fb_stride;
 emu emu
 (
 	.CLK_50M(FPGA_CLK2_50),
+
+`ifdef PSRAM_CHAMELEON96
+	.CLK_100M(clk_100m),
+`endif
 	.RESET(reset),
 	.HPS_BUS({f1, HDMI_TX_VS, 
 				 clk_100m, clk_ihdmi,
@@ -1780,6 +1974,14 @@ emu emu
 	.HDMI_FREEZE(freeze),
 	.HDMI_BLACKOUT(hdmi_blackout),
 	.HDMI_BOB_DEINT(bob_deint),
+
+`ifndef MISTER_CHAMELEON96
+	.LFB_FMT(LFB_FMT),
+	.LFB_BASE(LFB_BASE),
+	.LFB_WIDTH(LFB_WIDTH),
+	.LFB_HEIGHT(LFB_HEIGHT),
+	.LFB_STRIDE(LFB_STRIDE),
+`endif
 
 	.CLK_VIDEO(clk_vid),
 	.CE_PIXEL(ce_pix),
@@ -1842,6 +2044,20 @@ emu emu
 	.SDRAM_nCAS(SDRAM_nCAS),
 	.SDRAM_CLK(SDRAM_CLK),
 	.SDRAM_CKE(SDRAM_CKE),
+
+`ifdef PSRAM_CHAMELEON96
+	.PSRAM_SCLK(PSRAM_SCLK),
+	.PSRAM_CE_N(PSRAM_CE_N),
+	.PSRAM_SIO_OUT(PSRAM_SIO_OUT),
+	.PSRAM_SIO_OE(PSRAM_SIO_OE),
+	.PSRAM_SIO_IN(PSRAM_SIO_IN),
+
+	.PSRAM2_SCLK(PSRAM2_SCLK),
+	.PSRAM2_CE_N(PSRAM2_CE_N),
+	.PSRAM2_SIO_OUT(PSRAM2_SIO_OUT),
+	.PSRAM2_SIO_OE(PSRAM2_SIO_OE),
+	.PSRAM2_SIO_IN(PSRAM2_SIO_IN),
+`endif
 
 `ifdef MISTER_DUAL_SDRAM
 	.SDRAM2_DQ(SDRAM2_DQ),
