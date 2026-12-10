@@ -63,66 +63,87 @@ assign DDRAM_WE       = ram_write;
 assign dout = ram_q;
 assign ready = ~busy;
 
-reg  [7:0] ram_q;
-reg [27:0] ram_address;
-reg        ram_read;
-reg [63:0] ram_cache;
-reg        ram_write;
-reg  [7:0] cached;
-reg        busy;
+reg  [7:0] ram_q = 0;
+reg [27:0] ram_address = 0;
+reg        ram_read = 0;
+reg [63:0] ram_cache = 0;
+reg        ram_write = 0;
+reg  [7:0] cached = 0;
+reg        busy = 0;
+reg        read_wait = 0;
+reg        discard_read = 0;
+reg        old_rd = 0, old_we = 0;
 
-
+// One outstanding command. The core's rd/we strobes may arrive while
+// waitrequest is already high. Latch them in idle, then keep the Avalon
+// command and all associated signals stable until the slave accepts it.
+// readdatavalid is independent of waitrequest.
 always @(posedge DDRAM_CLK)
 begin
-	reg old_rd, old_we;
-	reg old_reset;
-	reg state;
+	old_rd <= rd;
+	old_we <= we;
 
-	old_reset <= reset;
-	if(old_reset && ~reset) begin
-		busy   <= 0;
-		state  <= 0;
-		cached <= 0;
-	end
-
-	if(!DDRAM_BUSY)
-	begin
-		ram_write <= 0;
-		ram_read  <= 0;
-		if(state) begin
-			if(DDRAM_DOUT_READY) begin
-				ram_q     <= DDRAM_DOUT[{ram_address[2:0], 3'b000} +:8];
-				ram_cache <= DDRAM_DOUT;
-				cached    <= 8'hFF;
-				state     <= 0;
-				busy      <= 0;
-			end
+	if(ram_write) begin
+		if(!DDRAM_BUSY) begin
+			ram_write <= 0;
+			busy <= 0;
 		end
-		else begin
-			old_rd <= rd;
-			old_we <= we;
-			busy   <= 0;
-
-			if(~old_we && we) begin
-				ram_cache[{addr[2:0], 3'b000} +:8] <= din;
-				ram_address <= addr;
-				busy        <= 1;
-				ram_write 	<= 1;
-				cached      <= ((ram_address[27:3] == addr[27:3]) ? cached : 8'h00) | (8'd1<<addr[2:0]);
+	end
+	else if(ram_read) begin
+		if(!DDRAM_BUSY) begin
+			ram_read <= 0;
+			if(DDRAM_DOUT_READY) begin
+				if(!reset && !discard_read) begin
+					ram_q <= DDRAM_DOUT[{ram_address[2:0],3'b000} +:8];
+					ram_cache <= DDRAM_DOUT;
+					cached <= 8'hFF;
+				end
+				busy <= 0;
 			end
-			else if(~old_rd && rd) begin
-				if((ram_address[27:3] == addr[27:3]) && (cached & (8'd1<<addr[2:0]))) begin
-					ram_q <= ram_cache[{addr[2:0], 3'b000} +:8];
+			else read_wait <= 1;
+		end
+	end
+	else if(read_wait) begin
+		if(DDRAM_DOUT_READY) begin
+			if(!reset && !discard_read) begin
+				ram_q <= DDRAM_DOUT[{ram_address[2:0],3'b000} +:8];
+				ram_cache <= DDRAM_DOUT;
+				cached <= 8'hFF;
+			end
+			read_wait <= 0;
+			busy <= 0;
+		end
+	end
+	else begin
+		busy <= 0;
+		discard_read <= 0;
+		if(!reset && !busy) begin
+			if(!old_we && we) begin
+				ram_cache[{addr[2:0],3'b000} +:8] <= din;
+				ram_address <= addr;
+				ram_write <= 1;
+				busy <= 1;
+				cached <= ((ram_address[27:3] == addr[27:3]) ? cached : 8'h00) | (8'd1 << addr[2:0]);
+			end
+			else if(!old_rd && rd) begin
+				if((ram_address[27:3] == addr[27:3]) && (cached & (8'd1 << addr[2:0]))) begin
+					ram_q <= ram_cache[{addr[2:0],3'b000} +:8];
 				end
 				else begin
 					ram_address <= addr;
-					ram_read    <= 1;
-					state       <= 1;
-					cached      <= 0;
+					ram_read <= 1;
+					cached <= 0;
 				end
 				busy <= 1;
 			end
 		end
+	end
+
+	// Do not abort an accepted Avalon command at a soft core reset.
+	// Invalidate cached contents and ignore its eventual read result.
+	if(reset) begin
+		cached <= 0;
+		discard_read <= 1;
 	end
 end
 
