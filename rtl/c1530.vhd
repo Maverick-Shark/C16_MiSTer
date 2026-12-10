@@ -97,6 +97,12 @@ begin
 		wave_len <= x"000004";
 		wave_cnt <= (others => '0');
 		get_24bits_len <= '0';
+		playing <= '0';
+		ear_inputD <= '0';
+		ear_input_detected <= '0';
+		ear_autostop_counter <= (others => '0');
+		cass_motor_D <= '1';
+		motor_counter <= (others => '0');
 		osd_play_stop_toggleD <= '0';
 		initial_delay <= '1';
 
@@ -180,16 +186,16 @@ begin
 
 		-- tap player
 
-		tap_player_tick_cnt <= tap_player_tick_cnt + '1';
-
 		if (playing = '1') and (wav_mode = '0') then
+			-- Preserve pulse and extended-length decoding phase while paused.
+			tap_player_tick_cnt <= tap_player_tick_cnt + '1';
 
 --			if ((tap_player_tick_cnt = "100000") and (skip_bytes = '0')) then -- divide by 33
 			if ((tap_player_tick_cnt = "011111") and (skip_bytes = '0')) then -- divide by 32
 
 				-- square wave period (1/2 duty cycle not mandatory, only falling edge matter)
 				if tap_version(1) = '0' then
-					if wave_cnt > '0' & wave_len(10 downto 1) then
+					if wave_cnt > '0' & wave_len(23 downto 1) then
 						cass_read <= '1';
 					else
 						cass_read <= '0';
@@ -321,7 +327,7 @@ BEGIN
 	scfifo_component : scfifo
 	GENERIC MAP (
 		add_ram_output_register => "OFF",
-		intended_device_family => "Cyclone III",
+		intended_device_family => "Cyclone V",
 		lpm_numwords => 64,
 		lpm_showahead => "OFF",
 		lpm_type => "scfifo",
