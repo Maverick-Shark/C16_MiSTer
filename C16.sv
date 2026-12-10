@@ -176,7 +176,7 @@ wire [10:0] ps2_key;
 wire        ioctl_download;
 wire  [7:0] ioctl_index;
 wire        ioctl_wr;
-wire [24:0] ioctl_addr;
+wire [26:0] ioctl_addr; // Match hps_io; reject rather than wrap oversized TAPs.
 wire  [7:0] ioctl_dout;
 wire        forced_scandoubler;
 
@@ -321,7 +321,7 @@ end
 /////////////////   ROM   /////////////////////////
 
 reg rom_loaded =0;
-always @(posedge clk_sys) if(ioctl_wr && (ioctl_addr[24:14]==1) && load_rom) rom_loaded <=1;
+always @(posedge clk_sys) if(ioctl_wr && (ioctl_addr[26:14]==1) && load_rom) rom_loaded <=1;
 
 // Kernal rom
 wire [7:0] kernal0_dout;
@@ -330,7 +330,7 @@ gen_rom #("rtl/roms/c16_kernal.mif") kernal0
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[24:14]==1) && load_rom),
+	.wren(ioctl_wr && (ioctl_addr[26:14]==1) && load_rom),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -356,7 +356,7 @@ gen_rom #("rtl/roms/c16_basic.mif") basic
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[24:14]==2) && load_rom),
+	.wren(ioctl_wr && (ioctl_addr[26:14]==2) && load_rom),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -371,7 +371,7 @@ gen_rom #("rtl/roms/3-plus-1_low.mif") funcl
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[24:14]==3) && load_rom),
+	.wren(ioctl_wr && (ioctl_addr[26:14]==3) && load_rom),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -386,7 +386,7 @@ gen_rom #("rtl/roms/3-plus-1_high.mif") funch
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[24:14]==4) && load_rom),
+	.wren(ioctl_wr && (ioctl_addr[26:14]==4) && load_rom),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -401,7 +401,7 @@ gen_rom cart_l
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[24:14]==0) && load_crt),
+	.wren(ioctl_wr && (ioctl_addr[26:14]==0) && load_crt),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -416,7 +416,7 @@ gen_rom cart_h
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[24:14]==1) && load_crt),
+	.wren(ioctl_wr && (ioctl_addr[26:14]==1) && load_crt),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -428,8 +428,8 @@ wire cart_reset = model & ioctl_download & load_crt;
 reg cartl,carth;
 always @(posedge clk_sys) begin
 	if(sys_reset) {cartl,carth} <= 0;
-	if(ioctl_wr && (ioctl_addr[24:14]==0) && load_crt) cartl <= 1;
-	if(ioctl_wr && (ioctl_addr[24:14]==1) && load_crt) carth <= 1;
+	if(ioctl_wr && (ioctl_addr[26:14]==0) && load_crt) cartl <= 1;
+	if(ioctl_wr && (ioctl_addr[26:14]==1) && load_crt) carth <= 1;
 end
 
 wire kern = (c16_addr[15:8]==8'hFC);
@@ -682,7 +682,7 @@ c1541_multi #(.PARPORT(0)) c1541
 	
 	.rom_addr(ioctl_addr[13:0]),
 	.rom_data(ioctl_dout),
-	.rom_wr(ioctl_wr && (ioctl_addr[24:14] == 0) && load_rom),
+	.rom_wr(ioctl_wr && (ioctl_addr[26:14] == 0) && load_rom),
 	.rom_std(romv)
 );
 
@@ -730,30 +730,59 @@ assign DDRAM_CLK = clk_sys;
 ddram ddram
 (
 	.*,
-	.addr((ioctl_download & load_tap) ? ioctl_addr : tap_play_addr),
+	.addr(tap_wr ? {3'b000,tap_write_addr} : {3'b000,tap_play_addr[24:0]}),
 	.dout(tap_data),
-	.din(ioctl_dout),
+	.din(tap_write_data),
 	.we(tap_wr),
 	.rd(tap_rd),
 	.ready(tap_data_ready)
 );
 
-reg       tap_wr;
-reg [1:0] tap_version;
+// Hold each host byte until the DDR transaction completes.
+reg        tap_wr = 0;
+reg  [1:0] tap_version = 0;
+reg [24:0] tap_write_addr;
+reg  [7:0] tap_write_data;
+reg        tap_pending = 0;
+reg        tap_inflight = 0;
+reg        tap_overflow = 0;
+wire       tap_download = ioctl_download & load_tap;
+reg        tap_download_d = 0;
+
 always @(posedge clk_sys) begin
-	reg old_reset;
-
-	old_reset <= reset;
-	if(~old_reset && reset) ioctl_wait <= 0;
-
+	tap_download_d <= tap_download;
 	tap_wr <= 0;
-	if(ioctl_wr & load_tap) begin
-		ioctl_wait <= 1;
-		tap_wr <= 1;
-		if (ioctl_addr == 'h0C) tap_version <= ioctl_dout[1:0];
-	end
-	else if(~tap_wr & ioctl_wait & tap_data_ready) begin
+	if(reset) begin
 		ioctl_wait <= 0;
+		tap_pending <= 0;
+		tap_inflight <= 0;
+		tap_overflow <= 0;
+		tap_version <= 0;
+	end
+	else begin
+		if(tap_download && !tap_download_d) begin
+			tap_overflow <= 0;
+			tap_version <= 0;
+		end
+		if(tap_download && ioctl_wr) begin
+			if(|ioctl_addr[26:25]) tap_overflow <= 1;
+			else if(!tap_overflow || !tap_download_d) begin
+				tap_write_addr <= ioctl_addr[24:0];
+				tap_write_data <= ioctl_dout;
+				tap_pending <= 1;
+				ioctl_wait <= 1;
+				if(ioctl_addr == 'h0C) tap_version <= ioctl_dout[1:0];
+			end
+		end
+		if(tap_pending && tap_data_ready && !tap_rd) begin
+			tap_wr <= 1;
+			tap_pending <= 0;
+			tap_inflight <= 1;
+		end
+		if(tap_inflight && !tap_wr && tap_data_ready) begin
+			tap_inflight <= 0;
+			ioctl_wait <= 0;
+		end
 	end
 end
 
@@ -762,14 +791,18 @@ wire [7:0] cass_dout = {5'b11111, ~cass_io_sel | (~tape_adc_act & cass_sense), 2
 
 reg        tap_rd;
 wire       tap_finish;
-reg [24:0] tap_play_addr;
-reg [24:0] tap_last_addr;
+reg [25:0] tap_play_addr = 0;
+reg [25:0] tap_last_addr = 0; // Exclusive end; 26 bits represent exactly 32 MiB.
 wire [7:0] tap_data;
 wire       tap_data_ready;
-wire       tap_reset = reset | (ioctl_download & load_tap) | status[18] | tap_finish | (cass_run & ((tap_last_addr - tap_play_addr) < 80));
+// Register the sticky player error before asserting its asynchronous reset.
+reg        tap_finish_q = 0;
+always @(posedge clk_sys) tap_finish_q <= reset ? 1'b0 : tap_finish;
+wire       tap_reset = reset | tap_download | status[18] | tap_finish_q | tap_overflow;
 reg        tap_wrreq;
 wire       tap_wrfull;
-wire       tap_loaded = (tap_play_addr < tap_last_addr);
+wire       tap_loaded = (tap_last_addr > 26'd20) && !tap_overflow;
+wire       tap_has_bytes = tap_play_addr < tap_last_addr;
 wire       cass_sense;
 wire       key_play;
 reg        tap_autoplay = 0;
@@ -778,12 +811,16 @@ always @(posedge clk_sys) begin
 	reg tap_cycle = 0;
 
 	if(tap_reset) begin
-		//C1530 module requires one more byte at the end due to fifo early check.
-		tap_last_addr <= (ioctl_download & load_tap) ? ioctl_addr+2'd2 : 25'd0;
+		// Show-ahead FIFO needs no padding; track actual host writes only.
+		if(reset || status[18] || !tap_download || !tap_download_d) tap_last_addr <= 0;
+		if(tap_download && ioctl_wr && !(|ioctl_addr[26:25]) &&
+		   (!tap_overflow || !tap_download_d) && !reset && !status[18])
+			tap_last_addr <= {1'b0,ioctl_addr[24:0]} + 26'd1;
 		tap_play_addr <= 0;
 		tap_rd <= 0;
+		tap_wrreq <= 0;
 		tap_cycle <= 0;
-		tap_autoplay <= ioctl_download & load_tap & ~status[10];
+		tap_autoplay <= tap_download & ~status[10];
 	end
 	else begin
 		tap_rd <= 0;
@@ -799,7 +836,7 @@ always @(posedge clk_sys) begin
 				end
 			end
 			else begin
-				if(~tap_wrfull & tap_loaded) begin
+				if(!tap_wrfull && tap_loaded && tap_has_bytes && tap_data_ready && !tap_pending && !tap_inflight && !tap_wr) begin
 					tap_rd <= 1;
 					tap_cycle <= 1;
 				end
@@ -830,7 +867,7 @@ c1530 c1530
 	.tap_fifo_wrfull(tap_wrfull),
 	.tap_fifo_error(tap_finish),
 
-	.osd_play_stop_toggle(status[16]|key_play|tap_autoplay),
+	.osd_play_stop_toggle(status[16]|key_play|(tap_autoplay & tap_loaded)),
 	.cass_motor(cass_motor),
 	.cass_sense(cass_sense),
 	.cass_read(cass_read),

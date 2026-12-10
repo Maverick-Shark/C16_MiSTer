@@ -24,7 +24,9 @@
 
 // 8-bit version
 
-module ddram
+module ddram #(
+	parameter [28:0] BASE_WORD_ADDR = 29'h06000000 // Preserve MiSTer by default.
+)
 (
 	input         reset,
 	input         DDRAM_CLK,
@@ -47,76 +49,73 @@ module ddram
 	output        ready        // dout is valid. Ready to accept new read/write.
 );
 
-assign DDRAM_BURSTCNT = 1;
-assign DDRAM_BE       = (8'd1<<ram_address[2:0]) | {8{ram_read}};
-assign DDRAM_ADDR     = {4'b0011, ram_address[27:3]}; // RAM at 0x30000000
-assign DDRAM_RD       = ram_read;
+localparam [1:0] IDLE = 0, WRITE_REQ = 1, READ_REQ = 2, READ_WAIT = 3;
+reg [1:0] state = IDLE;
+reg [7:0] ram_q = 0;
+reg [27:0] ram_address = 0;
+reg [63:0] ram_cache = 0;
+reg [7:0] cached = 0;
+reg discard_read = 0;
+
+assign DDRAM_BURSTCNT = 8'd1;
+assign DDRAM_BE       = (state == READ_REQ) ? 8'hFF : (8'd1 << ram_address[2:0]);
+assign DDRAM_ADDR     = BASE_WORD_ADDR + {4'b0000, ram_address[27:3]};
+assign DDRAM_RD       = (state == READ_REQ);
 assign DDRAM_DIN      = ram_cache;
-assign DDRAM_WE       = ram_write;
+assign DDRAM_WE       = (state == WRITE_REQ);
+assign dout           = ram_q;
+assign ready          = (state == IDLE) && !reset;
 
-assign dout = ram_q;
-assign ready = ~busy;
-
-reg  [7:0] ram_q;
-reg [27:0] ram_address;
-reg        ram_read;
-reg [63:0] ram_cache;
-reg        ram_write;
-reg  [7:0] cached;
-reg        busy;
-
-
-always @(posedge DDRAM_CLK)
-begin
-	reg old_rd, old_we;
-	reg old_reset;
-	reg state;
-
-	old_reset <= reset;
-	if(old_reset && ~reset) begin
-		busy   <= 0;
-		state  <= 0;
-		cached <= 0;
-	end
-
-	if(!DDRAM_BUSY)
-	begin
-		ram_write <= 0;
-		ram_read  <= 0;
-		if(state) begin
-			if(DDRAM_DOUT_READY) begin
-				ram_q     <= DDRAM_DOUT[{ram_address[2:0], 3'b000} +:8];
-				ram_cache <= DDRAM_DOUT;
-				cached    <= 8'hFF;
-				state     <= 0;
-				busy      <= 0;
-			end
-		end
-		else begin
-			old_rd <= rd;
-			old_we <= we;
-			busy   <= 0;
-
-			if(~old_we && we) begin
-				ram_cache[{addr[2:0], 3'b000} +:8] <= din;
-				ram_address <= addr;
-				busy        <= 1;
-				ram_write 	<= 1;
-				cached      <= ((ram_address[27:3] == addr[27:3]) ? cached : 8'h00) | (8'd1<<addr[2:0]);
-			end
-			else if(~old_rd && rd) begin
-				if((ram_address[27:3] == addr[27:3]) && (cached & (8'd1<<addr[2:0]))) begin
-					ram_q <= ram_cache[{addr[2:0], 3'b000} +:8];
-				end
-				else begin
+// Requests are one-clock strobes while ready. Hold command until accepted;
+// response validity is independent of waitrequest. Soft reset drains the
+// external transaction and invalidates the cache, not the DDR controller.
+always @(posedge DDRAM_CLK) begin
+	case(state)
+		IDLE: begin
+			discard_read <= 0;
+			if(!reset) begin
+				if(we) begin
+					ram_cache[{addr[2:0],3'b000} +:8] <= din;
 					ram_address <= addr;
-					ram_read    <= 1;
-					state       <= 1;
-					cached      <= 0;
+					cached <= ((ram_address[27:3] == addr[27:3]) ? cached : 8'h00) | (8'd1 << addr[2:0]);
+					state <= WRITE_REQ;
 				end
-				busy <= 1;
+				else if(rd) begin
+					if((ram_address[27:3] == addr[27:3]) && (cached & (8'd1 << addr[2:0]))) begin
+						ram_q <= ram_cache[{addr[2:0],3'b000} +:8];
+					end
+					else begin
+						ram_address <= addr;
+						cached <= 0;
+						state <= READ_REQ;
+					end
+				end
 			end
 		end
+		WRITE_REQ: if(!DDRAM_BUSY) state <= IDLE;
+		READ_REQ: if(!DDRAM_BUSY) begin
+			if(DDRAM_DOUT_READY) begin
+				if(!reset && !discard_read) begin
+					ram_q <= DDRAM_DOUT[{ram_address[2:0],3'b000} +:8];
+					ram_cache <= DDRAM_DOUT;
+					cached <= 8'hFF;
+				end
+				state <= IDLE;
+			end
+			else state <= READ_WAIT;
+		end
+		READ_WAIT: if(DDRAM_DOUT_READY) begin
+			if(!reset && !discard_read) begin
+				ram_q <= DDRAM_DOUT[{ram_address[2:0],3'b000} +:8];
+				ram_cache <= DDRAM_DOUT;
+				cached <= 8'hFF;
+			end
+			state <= IDLE;
+		end
+	endcase
+	if(reset) begin
+		cached <= 0;
+		discard_read <= 1;
 	end
 end
 

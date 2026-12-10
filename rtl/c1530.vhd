@@ -50,6 +50,7 @@ signal tap_fifo_do    : std_logic_vector(7 downto 0);
 signal tap_fifo_rdreq : std_logic;
 signal tap_fifo_empty : std_logic;
 signal get_24bits_len : std_logic;
+signal ext_bytes      : unsigned(1 downto 0);
 signal start_bytes    : std_logic_vector(7 downto 0);
 signal initial_delay  : std_logic;
 signal skip_bytes     : std_logic;
@@ -97,6 +98,13 @@ begin
 		wave_len <= x"000004";
 		wave_cnt <= (others => '0');
 		get_24bits_len <= '0';
+		ext_bytes <= (others => '0');
+		playing <= '0';
+		ear_inputD <= '0';
+		ear_input_detected <= '0';
+		ear_autostop_counter <= (others => '0');
+		cass_motor_D <= '1';
+		motor_counter <= (others => '0');
 		osd_play_stop_toggleD <= '0';
 		initial_delay <= '1';
 
@@ -180,16 +188,15 @@ begin
 
 		-- tap player
 
-		tap_player_tick_cnt <= tap_player_tick_cnt + '1';
-
 		if (playing = '1') and (wav_mode = '0') then
+			tap_player_tick_cnt <= tap_player_tick_cnt + '1';
 
 --			if ((tap_player_tick_cnt = "100000") and (skip_bytes = '0')) then -- divide by 33
-			if ((tap_player_tick_cnt = "011111") and (skip_bytes = '0')) then -- divide by 32
+			if ((tap_player_tick_cnt = "011111") and (skip_bytes = '0') and (get_24bits_len = '0')) then -- divide by 32
 
 				-- square wave period (1/2 duty cycle not mandatory, only falling edge matter)
 				if tap_version(1) = '0' then
-					if wave_cnt > '0' & wave_len(10 downto 1) then
+					if wave_cnt > '0' & wave_len(23 downto 1) then
 						cass_read <= '1';
 					else
 						cass_read <= '0';
@@ -211,6 +218,7 @@ begin
 						if tap_fifo_do = x"00" then
 							wave_len <= x"000100"; -- interpret data x00 for tap version 0
 							get_24bits_len <= tap_version(0) or tap_version(1);
+							ext_bytes <= (others => '0');
 						else
 							wave_len <= '0'&x"000" & tap_fifo_do & "000";
 							initial_delay <= '0';
@@ -222,10 +230,6 @@ begin
 			-- catch 24bits wave_len for data x00 in tap version 1,2
 			if (get_24bits_len = '1' ) and (skip_bytes = '0') and (tap_player_tick_cnt(0) = '1') then
 
-				if tap_player_tick_cnt = "000101" then
-					get_24bits_len <= '0';
-				end if;
-
 				if tap_fifo_empty = '1' then
 					tap_fifo_error <= '1';
 				else
@@ -233,6 +237,16 @@ begin
 					wave_len <= tap_fifo_do & wave_len(23 downto 8);
 					if initial_delay = '1' then
 						wave_len <= x"000004";
+					end if;
+					if ext_bytes = 2 then
+						get_24bits_len <= '0';
+						ext_bytes <= (others => '0');
+						if initial_delay = '0' and tap_fifo_do = x"00" and wave_len(23 downto 8) = x"0000" then
+							tap_fifo_error <= '1';
+							wave_len <= x"000001";
+						end if;
+					else
+						ext_bytes <= ext_bytes + 1;
 					end if;
 				end if;
 
@@ -245,7 +259,8 @@ begin
 			if (skip_bytes = '1' and tap_fifo_empty = '0' and tap_player_tick_cnt(0) = '1') then
 				tap_fifo_rdreq <= '1';
 				cass_read <= '1';
-				if start_bytes < X"14" then
+				-- Show-ahead FIFO: consume exactly the 20-byte TAP header.
+				if start_bytes < X"13" then
 					start_bytes <= start_bytes + X"01";
 				else
 					skip_bytes <= '0';
@@ -321,9 +336,9 @@ BEGIN
 	scfifo_component : scfifo
 	GENERIC MAP (
 		add_ram_output_register => "OFF",
-		intended_device_family => "Cyclone III",
+		intended_device_family => "Cyclone V",
 		lpm_numwords => 64,
-		lpm_showahead => "OFF",
+		lpm_showahead => "ON",
 		lpm_type => "scfifo",
 		lpm_width => 8,
 		lpm_widthu => 6,
