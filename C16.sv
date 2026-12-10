@@ -176,7 +176,7 @@ wire [10:0] ps2_key;
 wire        ioctl_download;
 wire  [7:0] ioctl_index;
 wire        ioctl_wr;
-wire [26:0] ioctl_addr; // Match hps_io; do not truncate oversized TAP addresses.
+wire [24:0] ioctl_addr;
 wire  [7:0] ioctl_dout;
 wire        forced_scandoubler;
 
@@ -192,7 +192,7 @@ wire        sd_buff_wr;
 wire  [1:0] img_mounted;
 wire        img_readonly;
 wire [31:0] img_size;
-wire        ioctl_wait;
+reg         ioctl_wait = 0;
 wire [21:0] gamma_bus;
 
 hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
@@ -321,7 +321,7 @@ end
 /////////////////   ROM   /////////////////////////
 
 reg rom_loaded =0;
-always @(posedge clk_sys) if(ioctl_wr && (ioctl_addr[26:14]==1) && load_rom) rom_loaded <=1;
+always @(posedge clk_sys) if(ioctl_wr && (ioctl_addr[24:14]==1) && load_rom) rom_loaded <=1;
 
 // Kernal rom
 wire [7:0] kernal0_dout;
@@ -330,7 +330,7 @@ gen_rom #("rtl/roms/c16_kernal.mif") kernal0
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[26:14]==1) && load_rom),
+	.wren(ioctl_wr && (ioctl_addr[24:14]==1) && load_rom),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -356,7 +356,7 @@ gen_rom #("rtl/roms/c16_basic.mif") basic
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[26:14]==2) && load_rom),
+	.wren(ioctl_wr && (ioctl_addr[24:14]==2) && load_rom),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -371,7 +371,7 @@ gen_rom #("rtl/roms/3-plus-1_low.mif") funcl
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[26:14]==3) && load_rom),
+	.wren(ioctl_wr && (ioctl_addr[24:14]==3) && load_rom),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -386,7 +386,7 @@ gen_rom #("rtl/roms/3-plus-1_high.mif") funch
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[26:14]==4) && load_rom),
+	.wren(ioctl_wr && (ioctl_addr[24:14]==4) && load_rom),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -401,7 +401,7 @@ gen_rom cart_l
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[26:14]==0) && load_crt),
+	.wren(ioctl_wr && (ioctl_addr[24:14]==0) && load_crt),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -416,7 +416,7 @@ gen_rom cart_h
 	.wrclock(clk_sys),
 	.wraddress(ioctl_addr[13:0]),
 	.data(ioctl_dout),
-	.wren(ioctl_wr && (ioctl_addr[26:14]==1) && load_crt),
+	.wren(ioctl_wr && (ioctl_addr[24:14]==1) && load_crt),
 
 	.rdclock(clk_sys),
 	.rdaddress(c16_addr[13:0]),
@@ -428,8 +428,8 @@ wire cart_reset = model & ioctl_download & load_crt;
 reg cartl,carth;
 always @(posedge clk_sys) begin
 	if(sys_reset) {cartl,carth} <= 0;
-	if(ioctl_wr && (ioctl_addr[26:14]==0) && load_crt) cartl <= 1;
-	if(ioctl_wr && (ioctl_addr[26:14]==1) && load_crt) carth <= 1;
+	if(ioctl_wr && (ioctl_addr[24:14]==0) && load_crt) cartl <= 1;
+	if(ioctl_wr && (ioctl_addr[24:14]==1) && load_crt) carth <= 1;
 end
 
 wire kern = (c16_addr[15:8]==8'hFC);
@@ -682,7 +682,7 @@ c1541_multi #(.PARPORT(0)) c1541
 	
 	.rom_addr(ioctl_addr[13:0]),
 	.rom_data(ioctl_dout),
-	.rom_wr(ioctl_wr && (ioctl_addr[26:14] == 0) && load_rom),
+	.rom_wr(ioctl_wr && (ioctl_addr[24:14] == 0) && load_rom),
 	.rom_std(romv)
 );
 
@@ -726,65 +726,87 @@ assign USER_OUT[6] = 1;
 
 ///////////////////////////////////////////////////
 
-// TAP storage uses the 64-bit HPS F2SDRAM interface.
 assign DDRAM_CLK = clk_sys;
-`ifdef MISTER_CHAMELEON96
-// Physical 0x1A000000..0x1BFFFFFF (32 MiB) within the distribution's
-// reserved/no-map 0x10000000..0x1FFFFFFF DDR window. Does not overlap
-// the host framebuffer at 0x1D000000 or ascal at 0x1E800000.
-localparam [28:0] TAP_DDR_BASE = 29'h03400000;
-`else
-localparam [28:0] TAP_DDR_BASE = 29'h06000000; // MiSTer: 0x30000000
-`endif
-
-wire [24:0] tap_mem_addr;
-wire [7:0] tap_mem_din, tap_data, tap_fifo_data;
-wire tap_wr, tap_rd, tap_data_ready;
-wire tap_reset, tap_wrreq, tap_wrfull, tap_finish, tap_loaded;
-wire tap_autoplay;
-wire [1:0] tap_version;
-wire cass_sense, key_play;
-
-ddram #(.BASE_WORD_ADDR(TAP_DDR_BASE)) ddram
+ddram ddram
 (
 	.*,
-	.addr(tap_mem_addr),
+	.addr((ioctl_download & load_tap) ? ioctl_addr : tap_play_addr),
 	.dout(tap_data),
-	.din(tap_mem_din),
+	.din(ioctl_dout),
 	.we(tap_wr),
 	.rd(tap_rd),
 	.ready(tap_data_ready)
 );
 
-tap_buffer tap_buffer
-(
-	.clk(clk_sys),
-	.reset(reset),
-	.unload(status[18]),
-	.download(ioctl_download & load_tap),
-	.host_wr(ioctl_wr),
-	.host_addr(ioctl_addr),
-	.host_data(ioctl_dout),
-	.host_wait(ioctl_wait),
-	.autoplay_enable(~status[10]),
-	.autoplay(tap_autoplay),
-	.tap_version(tap_version),
-	.loaded(tap_loaded),
-	.mem_addr(tap_mem_addr),
-	.mem_din(tap_mem_din),
-	.mem_we(tap_wr),
-	.mem_rd(tap_rd),
-	.mem_dout(tap_data),
-	.mem_ready(tap_data_ready),
-	.fifo_reset(tap_reset),
-	.fifo_full(tap_wrfull),
-	.fifo_error(tap_finish),
-	.fifo_data(tap_fifo_data),
-	.fifo_wrreq(tap_wrreq)
-);
+reg       tap_wr;
+reg [1:0] tap_version;
+always @(posedge clk_sys) begin
+	reg old_reset;
+
+	old_reset <= reset;
+	if(~old_reset && reset) ioctl_wait <= 0;
+
+	tap_wr <= 0;
+	if(ioctl_wr & load_tap) begin
+		ioctl_wait <= 1;
+		tap_wr <= 1;
+		if (ioctl_addr == 'h0C) tap_version <= ioctl_dout[1:0];
+	end
+	else if(~tap_wr & ioctl_wait & tap_data_ready) begin
+		ioctl_wait <= 0;
+	end
+end
 
 wire       cass_io_sel = (c16_addr[15:4] == 12'hFD1);
 wire [7:0] cass_dout = {5'b11111, ~cass_io_sel | (~tape_adc_act & cass_sense), 2'b11};
+
+reg        tap_rd;
+wire       tap_finish;
+reg [24:0] tap_play_addr;
+reg [24:0] tap_last_addr;
+wire [7:0] tap_data;
+wire       tap_data_ready;
+wire       tap_reset = reset | (ioctl_download & load_tap) | status[18] | tap_finish | (cass_run & ((tap_last_addr - tap_play_addr) < 80));
+reg        tap_wrreq;
+wire       tap_wrfull;
+wire       tap_loaded = (tap_play_addr < tap_last_addr);
+wire       cass_sense;
+wire       key_play;
+reg        tap_autoplay = 0;
+
+always @(posedge clk_sys) begin
+	reg tap_cycle = 0;
+
+	if(tap_reset) begin
+		//C1530 module requires one more byte at the end due to fifo early check.
+		tap_last_addr <= (ioctl_download & load_tap) ? ioctl_addr+2'd2 : 25'd0;
+		tap_play_addr <= 0;
+		tap_rd <= 0;
+		tap_cycle <= 0;
+		tap_autoplay <= ioctl_download & load_tap & ~status[10];
+	end
+	else begin
+		tap_rd <= 0;
+		tap_wrreq <= 0;
+		tap_autoplay <= 0;
+
+		if(~tap_rd & ~tap_wrreq) begin
+			if(tap_cycle) begin
+				if(tap_data_ready) begin
+					tap_play_addr <= tap_play_addr + 1'd1;
+					tap_cycle <= 0;
+					tap_wrreq <= 1;
+				end
+			end
+			else begin
+				if(~tap_wrfull & tap_loaded) begin
+					tap_rd <= 1;
+					tap_cycle <= 1;
+				end
+			end
+		end
+	end
+end
 
 reg [26:0] act_cnt;
 always @(posedge clk_sys) act_cnt <= act_cnt + (cass_sense ? 4'd1 : 4'd8);
@@ -803,7 +825,7 @@ c1530 c1530
 	.wav_mode(0),
 	.tap_version(tap_version),
 
-	.host_tap_in(tap_fifo_data),
+	.host_tap_in(tap_data),
 	.host_tap_wrreq(tap_wrreq),
 	.tap_fifo_wrfull(tap_wrfull),
 	.tap_fifo_error(tap_finish),
@@ -818,20 +840,12 @@ c1530 c1530
 );
 
 wire tape_adc, tape_adc_act;
-`ifdef MISTER_CHAMELEON96
-// No physical LTC2308 on Chameleon96. Never override digital TAP input.
-assign tape_adc = 1'b0;
-assign tape_adc_act = 1'b0;
-assign ADC_BUS = 4'bzzzz;
-`else
 ltc2308_tape #(.CLK_RATE(28375168)) ltc2308_tape
 (
-  .reset(reset),
   .clk(clk_sys),
   .ADC_BUS(ADC_BUS),
   .dout(tape_adc),
   .active(tape_adc_act)
 );
-`endif
 
 endmodule
