@@ -834,9 +834,10 @@ c1530 c1530
 	.clk32(clk_sys),
 	.restart_tape(tap_reset),
 	
-	.wav_mode(0),
+	.wav_mode(1'b0),
 	.tap_version(tap_version),
 
+	.host_tap_eof(tap_play_addr > tap_size),
 	.host_tap_in(tap_fifo_data),
 	.host_tap_wrreq(tap_wrreq),
 	.tap_fifo_wrfull(tap_wrfull),
@@ -848,7 +849,7 @@ c1530 c1530
 	.cass_read(cass_read),
 	.cass_write(cass_write),
 	.cass_run(cass_run),
-	.ear_input(0)
+	.ear_input(1'b0)
 );
 
 wire tape_adc, tape_adc_act;

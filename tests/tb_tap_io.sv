@@ -9,7 +9,12 @@ module tb_tap_io;
     tri [45:0] bus;
     assign bus[35:33]={fp,1'b0,strobe};
     assign bus[31:16]=host_word;
-    reg stall=0, valid=0;
+    tri [3:0] adc_bus;
+    assign adc_bus[2]=1'b0; // silent ADC on DE10-Nano
+    reg stall=0, valid=0, variable_latency=0;
+    reg [7:0] lfsr=8'h61;
+    always @(posedge clk) lfsr <= {lfsr[6:0],lfsr[7]^lfsr[5]^lfsr[4]^lfsr[3]};
+    wire busy=stall || valid || (variable_latency && lfsr[0]);
     reg [63:0] read_data;
     wire [28:0] address;
     wire [7:0] be;
@@ -17,7 +22,7 @@ module tb_tap_io;
     wire rd, we;
     reg [127:0] status=0;
     reg fifo_full=1, finish=0;
-    emu dut(.RESET(reset),.HPS_BUS(bus),.DDRAM_BUSY(stall || valid),
+    emu dut(.RESET(reset),.HPS_BUS(bus),.ADC_BUS(adc_bus),.DDRAM_BUSY(busy),
         .DDRAM_DOUT_READY(valid),.DDRAM_DOUT(read_data),.DDRAM_ADDR(address),
         .DDRAM_WE(we),.DDRAM_RD(rd),.DDRAM_BE(be),.DDRAM_DIN(write_data));
     initial begin
@@ -41,7 +46,7 @@ module tb_tap_io;
     localparam LAST=BASE+29'h3fffff;
     always @(posedge clk) begin
         valid <= 0;
-        if(!stall && !valid && (rd || we)) begin
+        if(!busy && (rd || we)) begin
             if(address < BASE || (address >= BASE+16 && address != LAST)) $fatal(1,"out-of-window command %h",address);
             if(we) begin
                 writes <= writes+1;
@@ -53,7 +58,7 @@ module tb_tap_io;
             end
             if(rd) begin
                 if(read_delay!=0) $fatal(1,"overlapping reads");
-                read_delay <= 4;
+                read_delay <= variable_latency ? 1+lfsr[4:1] : 4;
                 if((address-BASE)*8 >= length) $fatal(1,"read past image");
                 read_word <= address;
             end
@@ -66,7 +71,7 @@ module tb_tap_io;
             end
         end
         if(dut.c1530.host_tap_wrreq && !dut.c1530.restart_tape) begin
-            if(fifo_full || pushes>length) $fatal(1,"FIFO overrun");
+            if(dut.tap_wrfull || pushes>length) $fatal(1,"FIFO overrun");
             if(pushes<128 && pushes<length && dut.c1530.host_tap_in !== image[pushes])
                 $fatal(1,"FIFO[%0d] expected %h got %h",pushes,image[pushes],dut.c1530.host_tap_in);
             if(pushes=='h1ffffff && dut.c1530.host_tap_in !== 8'he7) $fatal(1,"last byte lost");
@@ -107,6 +112,8 @@ module tb_tap_io;
             end_file();
         end
     endtask
+    localparam [95:0] SIGNATURE="C16-TAPE-RAW";
+    time edge_time;
     integer prior_writes;
     initial begin
         for(integer i=0;i<128;i=i+1) image[i]=8'hc1+i;
@@ -180,8 +187,33 @@ module tb_tap_io;
         if(dut.tap_loaded || bus[37]!==0) $fatal(1,"partial upload mounted after reset");
         upload(24);
         if(!dut.tap_loaded) $fatal(1,"no recovery after reset");
-        $display("PASS: HPS file commands, short TAP, FIFO framing, reload, bounds and autoplay");
+        // Run through the actual FIFO and decoder to the 8501 port pin.
+        // This valid v2 image has 80 half waves, including a leading escape.
+        status[18]=1; repeat(2) @(negedge clk); status=0;
+        release dut.tap_wrfull; release dut.tap_finish; release dut.cass_run;
+        force dut.key_play=0; force dut.cass_motor=0;
+        for(integer i=0;i<12;i=i+1) image[i]=SIGNATURE[(11-i)*8+:8];
+        image[12]=2; image[13]=2; image[14]=0; image[15]=0;
+        image[16]=83; image[17]=0; image[18]=0; image[19]=0;
+        image[20]=0; image[21]=20; image[22]=0; image[23]=0;
+        for(integer i=24;i<103;i=i+1) image[i]=1;
+        pushes=0;
+        fifo_full=0; // external FIFO-full stimulus has been released
+        variable_latency=1;
+        upload(103);
+        wait(dut.cass_sense===0);
+        @(negedge dut.c16.port_in[4]);
+        for(integer i=0;i<80;i=i+1) begin
+            edge_time=$time;
+            @(dut.c16.port_in[4]);
+            if($isunknown(dut.c16.port_in[4]) ||
+               $time-edge_time != 10*32*((i==0) ? 20 : 8))
+                $fatal(1,"8501 cassette edge %0d took %0t",i,$time-edge_time);
+        end
+        wait(!dut.tap_loaded);
+        if(pushes!=104) $fatal(1,"incomplete cassette stream");
+        $display("PASS: HPS upload, bounds, FIFO, reload and 80 TAP half waves at the 8501 port");
         $finish;
     end
-    initial begin #200000; $fatal(1,"timeout in file I/O"); end
+    initial begin #1000000; $fatal(1,"timeout in file I/O or cassette playback"); end
 endmodule

@@ -63,6 +63,7 @@ always @(posedge clk) begin
 	convst <= 0;
 
 	if(reset) begin
+		dout_sync <= 0;
 		sum    <= 0;
 		tconv  <= 0;
 		bitcnt <= 0;
@@ -129,7 +130,16 @@ always @(posedge clk) begin
 	reg adc_sync_d;
 
 	adc_sync_d<=adc_sync;
-	if(adc_sync_d ^ adc_sync) begin
+	if(reset) begin
+		adc_sync_d <= 0;
+		data1 <= 0;
+		data2 <= 0;
+		data3 <= 0;
+		data4 <= 0;
+		sum <= 0;
+		dout <= 0;
+	end
+	else if(adc_sync_d ^ adc_sync) begin
 		data1 <= data2;
 		data2 <= data3;
 		data3 <= data4;
@@ -157,6 +167,12 @@ always @(posedge clk) begin
 
 	old_dout <= dout;
 	if(old_dout ^ dout) act <= 2;
+
+	if(reset) begin
+		onesec <= 0;
+		old_dout <= 0;
+		act <= 0;
+	end
 end
 
 endmodule
