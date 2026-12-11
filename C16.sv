@@ -176,7 +176,7 @@ wire [10:0] ps2_key;
 wire        ioctl_download;
 wire  [7:0] ioctl_index;
 wire        ioctl_wr;
-wire [24:0] ioctl_addr;
+wire [26:0] ioctl_addr;
 wire  [7:0] ioctl_dout;
 wire        forced_scandoubler;
 
@@ -192,7 +192,7 @@ wire        sd_buff_wr;
 wire  [1:0] img_mounted;
 wire        img_readonly;
 wire [31:0] img_size;
-reg         ioctl_wait = 0;
+wire        ioctl_wait;
 wire [21:0] gamma_bus;
 
 hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
@@ -726,89 +726,101 @@ assign USER_OUT[6] = 1;
 
 ///////////////////////////////////////////////////
 
+wire       cass_io_sel = (c16_addr[15:4] == 12'hFD1);
+wire [7:0] cass_dout = {5'b11111, ~cass_io_sel | (~tape_adc_act & cass_sense), 2'b11};
+wire       cass_sense, key_play;
+wire       tap_wrfull, tap_finish, tap_data_ready;
+wire [7:0] tap_data;
+wire       tap_download = ioctl_download && load_tap;
+reg        was_downloading = 0;
+reg        tap_loaded = 0, tap_autoplay = 0;
+reg  [1:0] tap_version;
+reg [25:0] tap_size, tap_play_addr;
+reg        bad_image;
+
+reg        write_pending = 0;
+reg [24:0] write_addr;
+reg  [7:0] write_data;
+wire       tap_cancel = reset || status[18];
+wire       host_byte = tap_download && ioctl_wr && !tap_cancel;
+wire       tap_wr = write_pending && tap_data_ready && !tap_cancel;
+assign ioctl_wait = host_byte || write_pending;
+
+wire [25:0] expected_addr = was_downloading ? tap_size : 26'd0;
+always @(posedge clk_sys) begin
+	was_downloading <= tap_download;
+	tap_autoplay <= 0;
+	if(tap_cancel) begin
+		tap_loaded <= 0;
+		tap_size <= 0;
+		bad_image <= tap_download;
+		write_pending <= 0;
+	end
+	else begin
+		if(tap_download && !was_downloading) begin
+			tap_size <= 0;
+			bad_image <= 0;
+			tap_loaded <= 0;
+		end
+
+		if(tap_wr) write_pending <= 0;
+		if(host_byte && (!bad_image || !was_downloading)) begin
+			// Reject gaps and overflow before narrowing the HPS byte address.
+			if(|ioctl_addr[26:25] || ioctl_addr != {1'b0, expected_addr} ||
+			   (ioctl_addr == 12 && ioctl_dout > 2)) begin
+				bad_image <= 1;
+			end
+			else begin
+				write_addr <= ioctl_addr[24:0];
+				write_data <= ioctl_dout;
+				write_pending <= 1;
+				tap_size <= {1'b0, ioctl_addr[24:0]} + 1'd1;
+				if(ioctl_addr == 12) tap_version <= ioctl_dout[1:0];
+			end
+		end
+
+		if(was_downloading && !tap_download) begin
+			tap_loaded <= !bad_image && tap_size > 20;
+			tap_autoplay <= !status[10] && !bad_image && tap_size > 20;
+		end
+		else if(tap_finish) tap_loaded <= 0;
+	end
+end
+
+wire tap_reset = tap_cancel || tap_download || !tap_loaded;
+reg  read_pending;
+wire can_fill = !tap_reset && !tap_wrfull && !write_pending;
+wire tap_rd = can_fill && !read_pending && tap_data_ready && tap_play_addr < tap_size;
+// The registered-output cassette FIFO needs one look-ahead byte after
+// the last pulse. Generate it here, including at the 32 MiB boundary.
+wire guard_byte = tap_play_addr == tap_size;
+wire tap_wrreq = can_fill && ((read_pending && tap_data_ready) || guard_byte);
+wire [7:0] tap_fifo_data = guard_byte ? 8'd0 : tap_data;
+always @(posedge clk_sys) begin
+	if(tap_reset) begin
+		tap_play_addr <= 0;
+		read_pending <= 0;
+	end
+	else if(tap_wrreq) begin
+		tap_play_addr <= tap_play_addr + 1'd1;
+		read_pending <= 0;
+	end
+	else if(tap_rd) read_pending <= 1;
+end
+
 assign DDRAM_CLK = clk_sys;
 ddram ddram
 (
 	.*,
-	.addr((ioctl_download & load_tap) ? ioctl_addr : tap_play_addr),
+	.addr({3'b000, tap_wr ? write_addr : tap_play_addr[24:0]}),
 	.dout(tap_data),
-	.din(ioctl_dout),
+	.din(write_data),
 	.we(tap_wr),
 	.rd(tap_rd),
 	.ready(tap_data_ready)
 );
 
-reg       tap_wr;
-reg [1:0] tap_version;
-always @(posedge clk_sys) begin
-	reg old_reset;
-
-	old_reset <= reset;
-	if(~old_reset && reset) ioctl_wait <= 0;
-
-	tap_wr <= 0;
-	if(ioctl_wr & load_tap) begin
-		ioctl_wait <= 1;
-		tap_wr <= 1;
-		if (ioctl_addr == 'h0C) tap_version <= ioctl_dout[1:0];
-	end
-	else if(~tap_wr & ioctl_wait & tap_data_ready) begin
-		ioctl_wait <= 0;
-	end
-end
-
-wire       cass_io_sel = (c16_addr[15:4] == 12'hFD1);
-wire [7:0] cass_dout = {5'b11111, ~cass_io_sel | (~tape_adc_act & cass_sense), 2'b11};
-
-reg        tap_rd;
-wire       tap_finish;
-reg [24:0] tap_play_addr;
-reg [24:0] tap_last_addr;
-wire [7:0] tap_data;
-wire       tap_data_ready;
-wire       tap_reset = reset | (ioctl_download & load_tap) | status[18] | tap_finish | (cass_run & ((tap_last_addr - tap_play_addr) < 80));
-reg        tap_wrreq;
-wire       tap_wrfull;
-wire       tap_loaded = (tap_play_addr < tap_last_addr);
-wire       cass_sense;
-wire       key_play;
-reg        tap_autoplay = 0;
-
-always @(posedge clk_sys) begin
-	reg tap_cycle = 0;
-
-	if(tap_reset) begin
-		//C1530 module requires one more byte at the end due to fifo early check.
-		tap_last_addr <= (ioctl_download & load_tap) ? ioctl_addr+2'd2 : 25'd0;
-		tap_play_addr <= 0;
-		tap_rd <= 0;
-		tap_cycle <= 0;
-		tap_autoplay <= ioctl_download & load_tap & ~status[10];
-	end
-	else begin
-		tap_rd <= 0;
-		tap_wrreq <= 0;
-		tap_autoplay <= 0;
-
-		if(~tap_rd & ~tap_wrreq) begin
-			if(tap_cycle) begin
-				if(tap_data_ready) begin
-					tap_play_addr <= tap_play_addr + 1'd1;
-					tap_cycle <= 0;
-					tap_wrreq <= 1;
-				end
-			end
-			else begin
-				if(~tap_wrfull & tap_loaded) begin
-					tap_rd <= 1;
-					tap_cycle <= 1;
-				end
-			end
-		end
-	end
-end
-
-reg [26:0] act_cnt;
+reg [26:0] act_cnt = 0;
 always @(posedge clk_sys) act_cnt <= act_cnt + (cass_sense ? 4'd1 : 4'd8);
 wire tape_led = tap_loaded && (act_cnt[26] ? ((cass_sense | ~cass_motor) && act_cnt[25:18] > act_cnt[7:0]) : act_cnt[25:18] <= act_cnt[7:0]);
 
@@ -825,7 +837,7 @@ c1530 c1530
 	.wav_mode(0),
 	.tap_version(tap_version),
 
-	.host_tap_in(tap_data),
+	.host_tap_in(tap_fifo_data),
 	.host_tap_wrreq(tap_wrreq),
 	.tap_fifo_wrfull(tap_wrfull),
 	.tap_fifo_error(tap_finish),
@@ -840,12 +852,19 @@ c1530 c1530
 );
 
 wire tape_adc, tape_adc_act;
+`ifdef MISTER_CHAMELEON96
+// The board has no LTC2308. Select the digital tape at all times.
+assign tape_adc = 1'b0;
+assign tape_adc_act = 1'b0;
+`else
 ltc2308_tape #(.CLK_RATE(28375168)) ltc2308_tape
 (
   .clk(clk_sys),
+  .reset(reset),
   .ADC_BUS(ADC_BUS),
   .dout(tape_adc),
   .active(tape_adc_act)
 );
+`endif
 
 endmodule
