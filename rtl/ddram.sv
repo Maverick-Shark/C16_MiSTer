@@ -49,7 +49,13 @@ module ddram
 
 assign DDRAM_BURSTCNT = 1;
 assign DDRAM_BE       = (8'd1<<ram_address[2:0]) | {8{ram_read}};
+`ifdef MISTER_CHAMELEON96
+// 32 MiB at 0x1A000000 in the Ch96 distribution's reserved DDR3L region.
+// F2SDRAM addresses 64-bit words. Bits 2:0 select the byte lane.
+assign DDRAM_ADDR     = {7'b0001101, ram_address[24:3]};
+`else
 assign DDRAM_ADDR     = {4'b0011, ram_address[27:3]}; // RAM at 0x30000000
+`endif
 assign DDRAM_RD       = ram_read;
 assign DDRAM_DIN      = ram_cache;
 assign DDRAM_WE       = ram_write;
