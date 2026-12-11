@@ -17,6 +17,7 @@ module tb_ddram;
     wire [28:0] address;
     wire [63:0] data_in;
     wire read_cmd, write_cmd, ready;
+    reg [63:0] mem0=0, mem1=0, memlast=0;
     reg immediate_response=0;
     wire busy = stall || response;
     wire immediate = immediate_response && read_cmd && !busy;
@@ -26,7 +27,6 @@ module tb_ddram;
         .DDRAM_BE(be),.DDRAM_WE(write_cmd),.addr(addr),.dout(dout),
         .din(din),.we(we),.rd(rd),.ready(ready));
 
-    reg [63:0] mem0=0, mem1=0, memlast=0;
     integer writes=0, reads=0, delay_count=0, i;
     reg [28:0] read_address;
     reg held=0;
@@ -40,7 +40,7 @@ module tb_ddram;
            ({address,be,data_in,read_cmd,write_cmd} !==
             {held_address,held_be,held_data,held_rd,held_we}))
             $fatal(1,"Avalon command changed during waitrequest");
-        held <=  (read_cmd || write_cmd) && busy;
+        held <= (read_cmd || write_cmd) && busy;
         held_address <= address; held_be <= be; held_data <= data_in;
         held_rd <= read_cmd; held_we <= write_cmd;
         if((read_cmd || write_cmd) && !busy) begin
