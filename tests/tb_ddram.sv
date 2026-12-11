@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 // Run with -DMISTER_CHAMELEON96; without it, check the original MiSTer map.
-// +strict additionally tests Avalon waitrequest/readvalid independence.
+// Run with a single outstanding read and independently stalled command channel.
 module tb_ddram;
 `ifdef MISTER_CHAMELEON96
     localparam [28:0] BASE = 29'h03400000;
@@ -17,11 +17,12 @@ module tb_ddram;
     wire [28:0] address;
     wire [63:0] data_in;
     wire read_cmd, write_cmd, ready;
-    wire busy = stall || (strict_mode && response);
-    reg strict_mode=0;
+    reg immediate_response=0;
+    wire busy = stall || response;
+    wire immediate = immediate_response && read_cmd && !busy;
     ddram dut(.reset(reset),.DDRAM_CLK(clk),.DDRAM_BUSY(busy),
-        .DDRAM_BURSTCNT(burst),.DDRAM_ADDR(address),.DDRAM_DOUT(data_out),
-        .DDRAM_DOUT_READY(response),.DDRAM_RD(read_cmd),.DDRAM_DIN(data_in),
+        .DDRAM_BURSTCNT(burst),.DDRAM_ADDR(address),.DDRAM_DOUT(immediate ? mem0 : data_out),
+        .DDRAM_DOUT_READY(response || immediate),.DDRAM_RD(read_cmd),.DDRAM_DIN(data_in),
         .DDRAM_BE(be),.DDRAM_WE(write_cmd),.addr(addr),.dout(dout),
         .din(din),.we(we),.rd(rd),.ready(ready));
 
@@ -35,14 +36,14 @@ module tb_ddram;
     reg held_rd, held_we;
     always @(posedge clk) begin
         response <= 0;
-        if(!reset && held &&
+        if(held &&
            ({address,be,data_in,read_cmd,write_cmd} !==
             {held_address,held_be,held_data,held_rd,held_we}))
             $fatal(1,"Avalon command changed during waitrequest");
-        held <= !reset && (read_cmd || write_cmd) && busy;
+        held <=  (read_cmd || write_cmd) && busy;
         held_address <= address; held_be <= be; held_data <= data_in;
         held_rd <= read_cmd; held_we <= write_cmd;
-        if(!reset && (read_cmd || write_cmd) && !busy) begin
+        if((read_cmd || write_cmd) && !busy) begin
             if(burst !== 8'd1) $fatal(1,"Unexpected burst length");
             if(address != BASE && address != BASE+1 && address != BASE+29'h3fffff)
                 $fatal(1,"Unexpected DDR word address %h",address);
@@ -58,7 +59,7 @@ module tb_ddram;
                 if(delay_count != 0) $fatal(1,"Overlapping reads");
                 reads <= reads+1;
                 read_address <= address;
-                delay_count <= 3;
+                if(!immediate) delay_count <= 3;
             end
         end
         if(delay_count>0) begin
@@ -97,9 +98,8 @@ module tb_ddram;
                 $fatal(1,"Read failed at %h: expected %h got %h",a,b,dout);
         end
     endtask
-    integer lane;
+    integer lane, saved_reads;
     initial begin
-        strict_mode=$test$plusargs("strict");
         repeat(4) @(negedge clk);
         reset=0;
         repeat(5) @(negedge clk);
@@ -112,12 +112,26 @@ module tb_ddram;
         for(lane=0;lane<8;lane=lane+1) read_byte(lane,8'h90+lane);
         read_byte(28'h0000008,8'hA5);
         read_byte(28'h1ffffff,8'h5A);
-        if(strict_mode) begin
-            // Original bridge drops a request first asserted during waitrequest.
-            write_byte(28'h0000008,8'hCC,4);
-            read_byte(28'h0000008,8'hCC);
-        end
-        $display("PASS: DDR address map, eight byte lanes, cache, final byte, strict=%0d",strict_mode);
+        if(reads != 3) $fatal(1,"expected one read per cache line");
+        write_byte(28'h0000008,8'hCC,4);
+        read_byte(28'h0000008,8'hCC);
+
+        // A core reset cancels the caller but must drain its stalled read.
+        @(negedge clk); addr=0; rd=1; stall=1;
+        @(negedge clk); rd=0; reset=1;
+        repeat(2) @(negedge clk);
+        reset=0;
+        repeat(2) @(negedge clk);
+        if(ready || !read_cmd) $fatal(1,"reset abandoned the stalled read");
+        stall=0;
+        wait(ready);
+        saved_reads=reads;
+        immediate_response=1;
+        read_byte(0,8'h90);
+        if(reads != saved_reads+1) $fatal(1,"reset left stale cache data");
+        read_byte(7,8'h97);
+        if(reads != saved_reads+1) $fatal(1,"same-cycle response was not cached");
+        $display("PASS: DDR map, lanes, cache, stalls, reset and read responses");
         $finish;
     end
     initial begin #20000; $fatal(1,"Timeout: bridge did not complete"); end

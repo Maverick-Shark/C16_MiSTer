@@ -39,7 +39,7 @@ module ddram
 	output  [7:0] DDRAM_BE,
 	output        DDRAM_WE,
 
-	input  [27:0] addr,        // 256MB at the end of 1GB
+	input  [27:0] addr,        // byte offset in the board-specific DDR window
 	output  [7:0] dout,        // data output to cpu
 	input   [7:0] din,         // data input from cpu
 	input         we,          // cpu requests write
@@ -47,8 +47,18 @@ module ddram
 	output        ready        // dout is valid. Ready to accept new read/write.
 );
 
-assign DDRAM_BURSTCNT = 1;
-assign DDRAM_BE       = (8'd1<<ram_address[2:0]) | {8{ram_read}};
+// A byte request is a one-clock pulse while ready. Only one Avalon
+// transaction can be outstanding. Keep its address/data until accepted.
+localparam [1:0] IDLE = 0, WRITE_CMD = 1, READ_CMD = 2, READ_DATA = 3;
+reg [1:0] state = IDLE;
+reg [27:0] ram_address;
+reg [7:0] write_byte, read_byte;
+reg [63:0] cache_line;
+reg cache_valid = 0;
+reg discard_read;
+
+assign DDRAM_BURSTCNT = 8'd1;
+assign DDRAM_BE       = DDRAM_RD ? 8'hff : (8'b1 << ram_address[2:0]);
 `ifdef MISTER_CHAMELEON96
 // 32 MiB at 0x1A000000 in the Ch96 distribution's reserved DDR3L region.
 // F2SDRAM addresses 64-bit words. Bits 2:0 select the byte lane.
@@ -56,73 +66,46 @@ assign DDRAM_ADDR     = {7'b0001101, ram_address[24:3]};
 `else
 assign DDRAM_ADDR     = {4'b0011, ram_address[27:3]}; // RAM at 0x30000000
 `endif
-assign DDRAM_RD       = ram_read;
-assign DDRAM_DIN      = ram_cache;
-assign DDRAM_WE       = ram_write;
+assign DDRAM_RD       = (state == READ_CMD);
+assign DDRAM_WE       = (state == WRITE_CMD);
+assign DDRAM_DIN      = {8{write_byte}};
+assign ready          = (state == IDLE) && !reset;
+assign dout           = read_byte;
 
-assign dout = ram_q;
-assign ready = ~busy;
+wire read_accepted = DDRAM_RD && !DDRAM_BUSY;
+wire read_returned = DDRAM_DOUT_READY && (read_accepted || state == READ_DATA);
 
-reg  [7:0] ram_q;
-reg [27:0] ram_address;
-reg        ram_read;
-reg [63:0] ram_cache;
-reg        ram_write;
-reg  [7:0] cached;
-reg        busy;
-
-
-always @(posedge DDRAM_CLK)
-begin
-	reg old_rd, old_we;
-	reg old_reset;
-	reg state;
-
-	old_reset <= reset;
-	if(old_reset && ~reset) begin
-		busy   <= 0;
-		state  <= 0;
-		cached <= 0;
-	end
-
-	if(!DDRAM_BUSY)
-	begin
-		ram_write <= 0;
-		ram_read  <= 0;
-		if(state) begin
-			if(DDRAM_DOUT_READY) begin
-				ram_q     <= DDRAM_DOUT[{ram_address[2:0], 3'b000} +:8];
-				ram_cache <= DDRAM_DOUT;
-				cached    <= 8'hFF;
-				state     <= 0;
-				busy      <= 0;
-			end
+always @(posedge DDRAM_CLK) begin
+	if(ready && (we || rd)) begin
+		ram_address <= addr;
+		discard_read <= 0;
+		if(we) begin
+			write_byte <= din;
+			cache_valid <= 0;
+			state <= WRITE_CMD;
+		end
+		else if(cache_valid && ram_address[27:3] == addr[27:3]) begin
+			read_byte <= cache_line[{addr[2:0], 3'b000} +: 8];
 		end
 		else begin
-			old_rd <= rd;
-			old_we <= we;
-			busy   <= 0;
-
-			if(~old_we && we) begin
-				ram_cache[{addr[2:0], 3'b000} +:8] <= din;
-				ram_address <= addr;
-				busy        <= 1;
-				ram_write 	<= 1;
-				cached      <= ((ram_address[27:3] == addr[27:3]) ? cached : 8'h00) | (8'd1<<addr[2:0]);
-			end
-			else if(~old_rd && rd) begin
-				if((ram_address[27:3] == addr[27:3]) && (cached & (8'd1<<addr[2:0]))) begin
-					ram_q <= ram_cache[{addr[2:0], 3'b000} +:8];
-				end
-				else begin
-					ram_address <= addr;
-					ram_read    <= 1;
-					state       <= 1;
-					cached      <= 0;
-				end
-				busy <= 1;
-			end
+			cache_valid <= 0;
+			state <= READ_CMD;
 		end
+	end
+
+	if(DDRAM_WE && !DDRAM_BUSY) state <= IDLE;
+	if(read_accepted) state <= READ_DATA;
+	if(read_returned) begin
+		read_byte <= DDRAM_DOUT[{ram_address[2:0], 3'b000} +: 8];
+		cache_line <= DDRAM_DOUT;
+		cache_valid <= !discard_read;
+		state <= IDLE;
+	end
+
+	// Drain in-flight commands across a core reset before reusing the port.
+	if(reset) begin
+		discard_read <= 1;
+		cache_valid <= 0;
 	end
 end
 
