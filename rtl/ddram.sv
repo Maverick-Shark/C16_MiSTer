@@ -1,9 +1,6 @@
 //
 // ddram.v
-//
-// DE10-nano DDR3 memory interface
-//
-// Copyright (c) 2017 Sorgelig
+// Copyright (c) 2017,2019 Sorgelig
 //
 //
 // This source file is free software: you can redistribute it and/or modify
@@ -22,11 +19,10 @@
 // ------------------------------------------
 //
 
-// 8-bit version
+// 16-bit version
 
 module ddram
 (
-	input         reset,
 	input         DDRAM_CLK,
 
 	input         DDRAM_BUSY,
@@ -39,73 +35,154 @@ module ddram
 	output  [7:0] DDRAM_BE,
 	output        DDRAM_WE,
 
-	input  [27:0] addr,        // byte offset in the board-specific DDR window
-	output  [7:0] dout,        // data output to cpu
-	input   [7:0] din,         // data input from cpu
-	input         we,          // cpu requests write
-	input         rd,          // cpu requests read
-	output        ready        // dout is valid. Ready to accept new read/write.
+	input         cache_rst,
+
+	input  [31:1] wraddr,
+	input  [15:0] din,
+	input         we_req,
+	output reg    we_ack,
+
+	input  [31:3] rdaddr,
+	output [63:0] dout,
+	input  [63:0] rom_din,
+	input   [7:0] rom_be,
+	input         rom_we,
+	input         rom_req,
+	output reg    rom_ack,
+
+	input  [31:3] rdaddr2,
+	output [63:0] dout2,
+	input         rd_req2,
+	output reg    rd_ack2
 );
 
-// A byte request is a one-clock pulse while ready. Only one Avalon
-// transaction can be outstanding. Keep its address/data until accepted.
-localparam [1:0] IDLE = 0, WRITE_CMD = 1, READ_CMD = 2, READ_DATA = 3;
-reg [1:0] state = IDLE;
-reg [27:0] ram_address;
-reg [7:0] write_byte, read_byte;
-reg [63:0] cache_line;
-reg cache_valid = 0;
-reg discard_read;
+assign DDRAM_BURSTCNT = ram_burst;
+assign DDRAM_BE       = ram_be | {8{ram_read}};
+assign DDRAM_ADDR     = ram_address;
+assign DDRAM_RD       = ram_read;
+assign DDRAM_DIN      = ram_data;
+assign DDRAM_WE       = ram_write;
 
-assign DDRAM_BURSTCNT = 8'd1;
-assign DDRAM_BE       = DDRAM_RD ? 8'hff : (8'b1 << ram_address[2:0]);
-`ifdef MISTER_CHAMELEON96
-// 32 MiB at 0x1A000000 in the Ch96 distribution's reserved DDR3L region.
-// F2SDRAM addresses 64-bit words. Bits 2:0 select the byte lane.
-assign DDRAM_ADDR     = {7'b0001101, ram_address[24:3]};
-`else
-assign DDRAM_ADDR     = {4'b0011, ram_address[27:3]}; // RAM at 0x30000000
-`endif
-assign DDRAM_RD       = (state == READ_CMD);
-assign DDRAM_WE       = (state == WRITE_CMD);
-assign DDRAM_DIN      = {8{write_byte}};
-assign ready          = (state == IDLE) && !reset;
-assign dout           = read_byte;
+//assign dout  =  ram_q[{rdaddr[2:1],  4'b0000} +:16];
+//assign dout2 = ram_q2[{rdaddr2[2:1], 4'b0000} +:16]; 
+assign dout = ram_q;
+assign dout2 = ram_q2;
 
-wire read_accepted = DDRAM_RD && !DDRAM_BUSY;
-wire read_returned = DDRAM_DOUT_READY && (read_accepted || state == READ_DATA);
+reg  [7:0] ram_burst;
+reg [63:0] ram_q, next_q, ram_q2, next_q2;
+reg [63:0] ram_data;
+reg [31:3] ram_address, cache_addr, cache_addr2;
+reg        ram_read = 0;
+reg        ram_write = 0;
+reg  [7:0] ram_be = 0;
+
+reg [1:0]  state  = 0;
+reg        ch = 0;
+
+reg [1:0]  cache_valid;
 
 always @(posedge DDRAM_CLK) begin
-	if(ready && (we || rd)) begin
-		ram_address <= addr;
-		discard_read <= 0;
-		if(we) begin
-			write_byte <= din;
-			cache_valid <= 0;
-			state <= WRITE_CMD;
-		end
-		else if(cache_valid && ram_address[27:3] == addr[27:3]) begin
-			read_byte <= cache_line[{addr[2:0], 3'b000} +: 8];
-		end
-		else begin
-			cache_valid <= 0;
-			state <= READ_CMD;
-		end
+	if (cache_rst) begin
+		cache_valid <= 2'b00;
 	end
 
-	if(DDRAM_WE && !DDRAM_BUSY) state <= IDLE;
-	if(read_accepted) state <= READ_DATA;
-	if(read_returned) begin
-		read_byte <= DDRAM_DOUT[{ram_address[2:0], 3'b000} +: 8];
-		cache_line <= DDRAM_DOUT;
-		cache_valid <= !discard_read;
-		state <= IDLE;
-	end
+	if(!DDRAM_BUSY) begin
+		ram_write <= 0;
+		ram_read  <= 0;
 
-	// Drain in-flight commands across a core reset before reusing the port.
-	if(reset) begin
-		discard_read <= 1;
-		cache_valid <= 0;
+		case(state)
+			0: if(we_ack != we_req) begin
+					ram_be      <= 8'd3<<{wraddr[2:1],1'b0};
+					ram_data		<= {4{din}};
+					ram_address <= wraddr[31:3];
+					ram_write 	<= 1;
+					ram_burst   <= 1;
+					ch          <= 1;
+					state       <= 1;
+				end
+				else if(rom_req != rom_ack) begin
+					if(rom_we) begin
+						ram_be      <= rom_be;
+						ram_data	<= rom_din;
+						ram_address <= rdaddr[31:3];
+						ram_write 	<= 1;
+						ram_burst   <= 1;
+						ch          <= 0;
+						state       <= 1;
+					end
+					else if(cache_valid[0] & (cache_addr == rdaddr[31:3])) rom_ack <= rom_req;
+					else if(cache_valid[0] & ((cache_addr+1'd1) == rdaddr[31:3])) begin
+						rom_ack     <= rom_req;
+						ram_q       <= next_q;
+						cache_addr  <= rdaddr[31:3];
+						ram_address <= rdaddr[31:3]+1'd1;
+						ram_read    <= 1;
+						ram_burst   <= 1;
+						ch 			<= 0; 
+						state       <= 3;
+					end
+					else begin
+						ram_address <= rdaddr[31:3];
+						cache_addr  <= rdaddr[31:3];
+						ram_read    <= 1;
+						ram_burst   <= 2;
+						ch 			<= 0; 
+						state       <= 2;
+					end 
+				end
+				else if(rd_req2 != rd_ack2) begin
+					if(cache_valid[1] & (cache_addr2 == rdaddr2[31:3])) rd_ack2 <= rd_req2;
+					else if(cache_valid[1] & ((cache_addr2+1'd1) == rdaddr2[31:3])) begin
+						rd_ack2     <= rd_req2;
+						ram_q2      <= next_q2;
+						cache_addr2 <= rdaddr2[31:3];
+						ram_address <= rdaddr2[31:3]+1'd1;
+						ram_read    <= 1;
+						ram_burst   <= 1;
+						ch 			<= 1;
+						state       <= 3;
+					end
+					else begin
+						ram_address <= rdaddr2[31:3];
+						cache_addr2 <= rdaddr2[31:3];
+						ram_read    <= 1;
+						ram_burst   <= 2;
+						ch 			<= 1;
+						state       <= 2;
+					end 
+				end 
+
+			1: begin
+					cache_valid <= 2'b00;
+					if(ch) we_ack <= we_req;
+					else rom_ack <= rom_req;
+					state <= 0;
+				end
+
+			2: if(DDRAM_DOUT_READY) begin
+					if (~ch) begin
+						ram_q  <= DDRAM_DOUT;
+						rom_ack <= rom_req;
+					end
+					else begin
+						ram_q2  <= DDRAM_DOUT;
+						rd_ack2 <= rd_req2;
+					end 
+					state <= 3;
+				end
+
+			3: if(DDRAM_DOUT_READY) begin
+					if (~ch) begin
+						next_q <= DDRAM_DOUT;
+						cache_valid[0] <= 1'b1;
+					end
+					else begin
+						next_q2 <= DDRAM_DOUT;
+						cache_valid[1] <= 1'b1;
+					end
+					state <= 0;
+				end
+		endcase
 	end
 end
 

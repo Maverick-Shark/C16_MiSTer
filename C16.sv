@@ -808,16 +808,60 @@ always @(posedge clk_sys) begin
 	else if(tap_rd) read_pending <= 1;
 end
 
+`ifdef MISTER_CHAMELEON96
+// 32 MiB of reserved DDR3L, plus room for the bridge's one-word read-ahead.
+localparam [31:0] TAP_DDR_BASE = 32'h14000000;
+`else
+localparam [31:0] TAP_DDR_BASE = 32'h30000000;
+`endif
+
+// Convert one-clock TAP byte requests to the bridge's toggle protocol.
+// Hold the payload through acknowledgement, even across a cassette reset.
+reg        tap_ddr_pending = 0;
+reg        tap_ddr_phase, tap_ddr_write;
+reg [24:0] tap_ddr_offset;
+reg  [7:0] tap_ddr_byte;
+wire       tap_ddr_ack;
+wire [63:0] tap_ddr_word;
+assign tap_data_ready = !reset && !tap_ddr_pending;
+assign tap_data = tap_ddr_word[{tap_ddr_offset[2:0], 3'b000} +: 8];
+
+always @(posedge clk_sys) begin
+	if(tap_wr || tap_rd) begin
+		tap_ddr_pending <= 1;
+		tap_ddr_phase <= ~tap_ddr_ack;
+		tap_ddr_write <= tap_wr;
+		tap_ddr_offset <= tap_wr ? write_addr : tap_play_addr[24:0];
+		tap_ddr_byte <= write_data;
+	end
+	else if(tap_ddr_phase == tap_ddr_ack) tap_ddr_pending <= 0;
+end
+
+// Match idle request/ack phases so unused channels cannot issue commands
+// on power-up. Only the masked ROM port can access DDR on behalf of TAP.
+wire unused_we_ack, unused_rd_ack2;
 assign DDRAM_CLK = clk_sys;
 ddram ddram
 (
 	.*,
-	.addr({3'b000, tap_wr ? write_addr : tap_play_addr[24:0]}),
-	.dout(tap_data),
-	.din(write_data),
-	.we(tap_wr),
-	.rd(tap_rd),
-	.ready(tap_data_ready)
+	// Avalon waitrequest stalls an asserted command. Returning burst beats
+	// are independent of waitrequest after that command has been accepted.
+	.DDRAM_BUSY(DDRAM_BUSY && (DDRAM_RD || DDRAM_WE)),
+	.cache_rst(reset),
+
+	.wraddr(31'd0), .din(16'd0),
+	.we_req(unused_we_ack), .we_ack(unused_we_ack),
+
+	.rdaddr({TAP_DDR_BASE[31:25], tap_ddr_offset[24:3]}),
+	.dout(tap_ddr_word),
+	.rom_din({8{tap_ddr_byte}}),
+	.rom_be(8'b1 << tap_ddr_offset[2:0]),
+	.rom_we(tap_ddr_write),
+	.rom_req(tap_ddr_pending ? tap_ddr_phase : tap_ddr_ack),
+	.rom_ack(tap_ddr_ack),
+
+	.rdaddr2(29'd0), .dout2(),
+	.rd_req2(unused_rd_ack2), .rd_ack2(unused_rd_ack2)
 );
 
 reg [26:0] act_cnt = 0;
