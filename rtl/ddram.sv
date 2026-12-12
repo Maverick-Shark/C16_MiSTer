@@ -24,7 +24,10 @@
 
 // 8-bit version
 
-module ddram
+module ddram #(
+	parameter [31:0] BASE = 32'h30000000, // Physical byte address, aligned to 8 bytes
+	parameter [31:0] SIZE = 32'h02000000  // Reserved byte capacity, aligned to 8 bytes
+)
 (
 	input         reset,
 	input         DDRAM_CLK,
@@ -39,83 +42,84 @@ module ddram
 	output  [7:0] DDRAM_BE,
 	output        DDRAM_WE,
 
-	input  [27:0] addr,        // 256MB at the end of 1GB
-	output  [7:0] dout,        // data output to cpu
+	input  [27:0] addr,        // byte offset, never a physical address
+	output reg [7:0] dout = 0, // data output to cpu
 	input   [7:0] din,         // data input from cpu
 	input         we,          // cpu requests write
 	input         rd,          // cpu requests read
 	output        ready        // dout is valid. Ready to accept new read/write.
 );
 
-assign DDRAM_BURSTCNT = 1;
-assign DDRAM_BE       = (8'd1<<ram_address[2:0]) | {8{ram_read}};
-assign DDRAM_ADDR     = {4'b0011, ram_address[27:3]}; // RAM at 0x30000000
-assign DDRAM_RD       = ram_read;
-assign DDRAM_DIN      = ram_cache;
-assign DDRAM_WE       = ram_write;
+localparam [1:0] IDLE = 0, WRITE_CMD = 1, READ_CMD = 2, READ_DATA = 3;
+reg [1:0] state = IDLE;
+reg [27:0] request_addr = 0;
+reg [7:0] request_data = 0;
+reg [24:0] cache_tag = 0;
+reg [63:0] cache_data = 0;
+reg cache_valid = 0;
 
-assign dout = ram_q;
-assign ready = ~busy;
+// The C16 uses at most 32 MiB. Check the full offset and configuration;
+// an out-of-range request must never produce a physical DDR command.
+localparam [32:0] END_BYTE = {1'b0,BASE} + {1'b0,SIZE};
+localparam CONFIG_OK = BASE[2:0] == 0 && SIZE[2:0] == 0 &&
+                       SIZE != 0 && SIZE <= 32'h02000000 &&
+`ifdef MISTER_CHAMELEON96
+                       ((BASE >= 32'h10000000 && END_BYTE <= 33'h0_1B800000) ||
+                        (BASE >= 32'h1BC00000 && END_BYTE <= 33'h0_1C000000));
+`else
+                       END_BYTE <= 33'h1_00000000;
+`endif
+wire address_ok = CONFIG_OK && ({4'b0000,addr} < SIZE);
 
-reg  [7:0] ram_q;
-reg [27:0] ram_address;
-reg        ram_read;
-reg [63:0] ram_cache;
-reg        ram_write;
-reg  [7:0] cached;
-reg        busy;
+assign DDRAM_BURSTCNT = 8'd1;
+// Avalon port 1 addresses 64-bit words. Shift the base once, not the offset twice.
+assign DDRAM_ADDR = BASE[31:3] + {4'b0000,request_addr[27:3]};
+assign DDRAM_BE = DDRAM_WE ? (8'd1 << request_addr[2:0]) : 8'hFF;
+assign DDRAM_RD = state == READ_CMD;
+assign DDRAM_WE = state == WRITE_CMD;
+assign DDRAM_DIN = {8{request_data}};
+assign ready = state == IDLE && !reset;
 
-
-always @(posedge DDRAM_CLK)
-begin
-	reg old_rd, old_we;
-	reg old_reset;
-	reg state;
-
-	old_reset <= reset;
-	if(old_reset && ~reset) begin
-		busy   <= 0;
-		state  <= 0;
-		cached <= 0;
-	end
-
-	if(!DDRAM_BUSY)
-	begin
-		ram_write <= 0;
-		ram_read  <= 0;
-		if(state) begin
-			if(DDRAM_DOUT_READY) begin
-				ram_q     <= DDRAM_DOUT[{ram_address[2:0], 3'b000} +:8];
-				ram_cache <= DDRAM_DOUT;
-				cached    <= 8'hFF;
-				state     <= 0;
-				busy      <= 0;
-			end
-		end
-		else begin
-			old_rd <= rd;
-			old_we <= we;
-			busy   <= 0;
-
-			if(~old_we && we) begin
-				ram_cache[{addr[2:0], 3'b000} +:8] <= din;
-				ram_address <= addr;
-				busy        <= 1;
-				ram_write 	<= 1;
-				cached      <= ((ram_address[27:3] == addr[27:3]) ? cached : 8'h00) | (8'd1<<addr[2:0]);
-			end
-			else if(~old_rd && rd) begin
-				if((ram_address[27:3] == addr[27:3]) && (cached & (8'd1<<addr[2:0]))) begin
-					ram_q <= ram_cache[{addr[2:0], 3'b000} +:8];
+always @(posedge DDRAM_CLK) begin
+	// reset is the platform RESET, not a local CPU/tape reset.
+	if (reset) begin
+		state <= IDLE;
+		cache_valid <= 0;
+		request_addr <= 0;
+		request_data <= 0;
+		dout <= 0;
+	end else begin
+		case (state)
+			IDLE: begin
+				if (we && address_ok) begin
+					request_addr <= addr;
+					request_data <= din;
+					cache_valid <= 0;
+					state <= WRITE_CMD;
+				end else if (rd && address_ok) begin
+					if (cache_valid && cache_tag == addr[27:3])
+						dout <= cache_data[{addr[2:0],3'b000} +:8];
+					else begin
+						request_addr <= addr;
+						state <= READ_CMD;
+					end
 				end
-				else begin
-					ram_address <= addr;
-					ram_read    <= 1;
-					state       <= 1;
-					cached      <= 0;
-				end
-				busy <= 1;
 			end
+			WRITE_CMD: if (!DDRAM_BUSY) state <= IDLE;
+			READ_CMD: if (!DDRAM_BUSY) state <= READ_DATA;
+			READ_DATA: ;
+			default: state <= IDLE;
+		endcase
+
+		// A response can arrive on the acceptance cycle or later, even
+		// when waitrequest is high. Do not gate delayed data by BUSY.
+		if (DDRAM_DOUT_READY && (state == READ_DATA ||
+		    (state == READ_CMD && !DDRAM_BUSY))) begin
+			dout <= DDRAM_DOUT[{request_addr[2:0],3'b000} +:8];
+			cache_tag <= request_addr[27:3];
+			cache_data <= DDRAM_DOUT;
+			cache_valid <= 1;
+			state <= IDLE;
 		end
 	end
 end

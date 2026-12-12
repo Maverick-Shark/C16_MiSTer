@@ -176,7 +176,8 @@ wire [10:0] ps2_key;
 wire        ioctl_download;
 wire  [7:0] ioctl_index;
 wire        ioctl_wr;
-wire [24:0] ioctl_addr;
+wire [26:0] ioctl_addr_full;
+wire [24:0] ioctl_addr = ioctl_addr_full[24:0]; // Preserve existing non-TAP loaders.
 wire  [7:0] ioctl_dout;
 wire        forced_scandoubler;
 
@@ -192,7 +193,7 @@ wire        sd_buff_wr;
 wire  [1:0] img_mounted;
 wire        img_readonly;
 wire [31:0] img_size;
-reg         ioctl_wait = 0;
+wire        ioctl_wait;
 wire [21:0] gamma_bus;
 
 hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
@@ -211,7 +212,7 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
 	.ioctl_download(ioctl_download),
 	.ioctl_index(ioctl_index),
 	.ioctl_wr(ioctl_wr),
-	.ioctl_addr(ioctl_addr),
+	.ioctl_addr(ioctl_addr_full),
 	.ioctl_dout(ioctl_dout),
 	.ioctl_wait(ioctl_wait),
 
@@ -726,87 +727,78 @@ assign USER_OUT[6] = 1;
 
 ///////////////////////////////////////////////////
 
+// TAP files reside in reserved HPS DDR3L, not in C16 main RAM.
+// DDR_MAP.md: the 0x10000000..0x1B7FFFFF window is free on C16.
+// Never allocate from the host framebuffer or the always-active ascal vbuf.
+`ifdef MISTER_CHAMELEON96
+localparam [31:0] TAPE_DDR_BASE = 32'h14000000;
+`else
+localparam [31:0] TAPE_DDR_BASE = 32'h30000000;
+`endif
+// Keep the original 25-bit file-offset capacity; size includes the TAP header.
+localparam [31:0] TAPE_DDR_SIZE = 32'h02000000;
+
 assign DDRAM_CLK = clk_sys;
-ddram ddram
+wire [24:0] tap_mem_addr;
+wire [7:0] tap_mem_din, tap_mem_dout, tap_data;
+wire tap_mem_rd, tap_mem_we, tap_mem_ready;
+wire tap_reset, tap_finish, tap_loaded, tap_autoplay;
+wire tap_wrreq, tap_wrfull;
+wire [1:0] tap_version;
+wire cass_sense, key_play;
+
+ddram #(.BASE(TAPE_DDR_BASE), .SIZE(TAPE_DDR_SIZE)) ddram
 (
-	.*,
-	.addr((ioctl_download & load_tap) ? ioctl_addr : tap_play_addr),
-	.dout(tap_data),
-	.din(ioctl_dout),
-	.we(tap_wr),
-	.rd(tap_rd),
-	.ready(tap_data_ready)
+	// The platform reset owns the F2SDRAM interface. A C16-only reset
+	// cancels the tape operation but lets an outstanding DDR access finish.
+	.reset(RESET),
+	.DDRAM_CLK(DDRAM_CLK),
+	.DDRAM_BUSY(DDRAM_BUSY),
+	.DDRAM_BURSTCNT(DDRAM_BURSTCNT),
+	.DDRAM_ADDR(DDRAM_ADDR),
+	.DDRAM_DOUT(DDRAM_DOUT),
+	.DDRAM_DOUT_READY(DDRAM_DOUT_READY),
+	.DDRAM_RD(DDRAM_RD),
+	.DDRAM_DIN(DDRAM_DIN),
+	.DDRAM_BE(DDRAM_BE),
+	.DDRAM_WE(DDRAM_WE),
+	.addr({3'b000, tap_mem_addr}),
+	.dout(tap_mem_dout),
+	.din(tap_mem_din),
+	.we(tap_mem_we),
+	.rd(tap_mem_rd),
+	.ready(tap_mem_ready)
 );
 
-reg       tap_wr;
-reg [1:0] tap_version;
-always @(posedge clk_sys) begin
-	reg old_reset;
-
-	old_reset <= reset;
-	if(~old_reset && reset) ioctl_wait <= 0;
-
-	tap_wr <= 0;
-	if(ioctl_wr & load_tap) begin
-		ioctl_wait <= 1;
-		tap_wr <= 1;
-		if (ioctl_addr == 'h0C) tap_version <= ioctl_dout[1:0];
-	end
-	else if(~tap_wr & ioctl_wait & tap_data_ready) begin
-		ioctl_wait <= 0;
-	end
-end
+c16_tap_buffer #(.SIZE(TAPE_DDR_SIZE)) tape_buffer
+(
+	.clk(clk_sys),
+	.reset(reset),
+	.eject(status[18]),
+	.finished(tap_finish),
+	.no_autoplay(status[10]),
+	.download(ioctl_download && load_tap),
+	.host_wr(ioctl_wr),
+	.host_addr(ioctl_addr_full),
+	.host_data(ioctl_dout),
+	.host_wait(ioctl_wait),
+	.version(tap_version),
+	.restart(tap_reset),
+	.autoplay(tap_autoplay),
+	.loaded(tap_loaded),
+	.mem_we(tap_mem_we),
+	.mem_rd(tap_mem_rd),
+	.mem_addr(tap_mem_addr),
+	.mem_din(tap_mem_din),
+	.mem_dout(tap_mem_dout),
+	.mem_ready(tap_mem_ready),
+	.fifo_full(tap_wrfull),
+	.fifo_wr(tap_wrreq),
+	.fifo_data(tap_data)
+);
 
 wire       cass_io_sel = (c16_addr[15:4] == 12'hFD1);
 wire [7:0] cass_dout = {5'b11111, ~cass_io_sel | (~tape_adc_act & cass_sense), 2'b11};
-
-reg        tap_rd;
-wire       tap_finish;
-reg [24:0] tap_play_addr;
-reg [24:0] tap_last_addr;
-wire [7:0] tap_data;
-wire       tap_data_ready;
-wire       tap_reset = reset | (ioctl_download & load_tap) | status[18] | tap_finish | (cass_run & ((tap_last_addr - tap_play_addr) < 80));
-reg        tap_wrreq;
-wire       tap_wrfull;
-wire       tap_loaded = (tap_play_addr < tap_last_addr);
-wire       cass_sense;
-wire       key_play;
-reg        tap_autoplay = 0;
-
-always @(posedge clk_sys) begin
-	reg tap_cycle = 0;
-
-	if(tap_reset) begin
-		//C1530 module requires one more byte at the end due to fifo early check.
-		tap_last_addr <= (ioctl_download & load_tap) ? ioctl_addr+2'd2 : 25'd0;
-		tap_play_addr <= 0;
-		tap_rd <= 0;
-		tap_cycle <= 0;
-		tap_autoplay <= ioctl_download & load_tap & ~status[10];
-	end
-	else begin
-		tap_rd <= 0;
-		tap_wrreq <= 0;
-		tap_autoplay <= 0;
-
-		if(~tap_rd & ~tap_wrreq) begin
-			if(tap_cycle) begin
-				if(tap_data_ready) begin
-					tap_play_addr <= tap_play_addr + 1'd1;
-					tap_cycle <= 0;
-					tap_wrreq <= 1;
-				end
-			end
-			else begin
-				if(~tap_wrfull & tap_loaded) begin
-					tap_rd <= 1;
-					tap_cycle <= 1;
-				end
-			end
-		end
-	end
-end
 
 reg [26:0] act_cnt;
 always @(posedge clk_sys) act_cnt <= act_cnt + (cass_sense ? 4'd1 : 4'd8);
@@ -840,6 +832,12 @@ c1530 c1530
 );
 
 wire tape_adc, tape_adc_act;
+`ifdef MISTER_CHAMELEON96
+// ch96_top has no physical ADC. Do not let a phantom analog input
+// override the cassette data or PLAY sense from c1530.
+assign {tape_adc, tape_adc_act} = 2'b00;
+assign ADC_BUS = 4'bzzzz;
+`else
 ltc2308_tape #(.CLK_RATE(28375168)) ltc2308_tape
 (
   .clk(clk_sys),
@@ -847,5 +845,141 @@ ltc2308_tape #(.CLK_RATE(28375168)) ltc2308_tape
   .dout(tape_adc),
   .active(tape_adc_act)
 );
+`endif
+
+endmodule
+
+// C16 TAP transport, kept in this file so no Quartus project changes are needed.
+// Byte requests use ready/valid strobes in clk_sys. The existing c1530 is
+// unchanged: its normal-mode FIFO needs one look-ahead byte after the file.
+module c16_tap_buffer #(
+	parameter [31:0] SIZE = 32'h02000000
+)(
+	input clk,
+	input reset,
+	input eject,
+	input finished,
+	input no_autoplay,
+	input download,
+	input host_wr,
+	input [26:0] host_addr,
+	input [7:0] host_data,
+	output host_wait,
+	output reg [1:0] version = 0,
+	output restart,
+	output reg autoplay = 0,
+	output loaded,
+	output mem_we,
+	output mem_rd,
+	output [24:0] mem_addr,
+	output reg [7:0] mem_din = 0,
+	input [7:0] mem_dout,
+	input mem_ready,
+	input fifo_full,
+	output fifo_wr,
+	output [7:0] fifo_data
+);
+
+// 26 bits can represent the exclusive end of a full 32 MiB file.
+reg [25:0] length = 0, position = 0;
+reg [24:0] write_addr = 0;
+reg was_downloading = 0, was_loading = 0;
+reg rejected = 0, valid_image = 0;
+reg pending_write = 0, writing = 0, pending_read = 0;
+reg padded = 0, end_of_tape = 0;
+
+wire new_download = download && !was_downloading;
+wire loading = download || pending_write || writing;
+wire [25:0] expected_addr = new_download ? 26'd0 : length;
+
+assign loaded = valid_image && !loading && !reset && !eject && !end_of_tape;
+assign restart = reset || eject || loading || end_of_tape;
+
+// Never stall non-TAP HPS traffic or the platform during reset. Include the
+// input strobe itself so the HPS cannot send another byte before we latch it.
+assign host_wait = download && !reset && !eject &&
+                   (host_wr || pending_write || writing);
+assign mem_we = pending_write && !writing && mem_ready &&
+                !reset && !eject && !new_download;
+assign mem_rd = loaded && !restart && !pending_read && !fifo_full &&
+                position < length && mem_ready;
+assign mem_addr = mem_we ? write_addr : position[24:0];
+
+wire padding = !pending_read && position == length && !padded;
+assign fifo_wr = loaded && !restart && !fifo_full &&
+                 ((pending_read && mem_ready) || padding);
+assign fifo_data = padding ? 8'h00 : mem_dout;
+
+always @(posedge clk) begin
+	was_downloading <= download;
+	was_loading <= loading;
+	autoplay <= 0;
+	// Break the c1530 asynchronous restart/error feedback path.
+	end_of_tape <= finished && loaded;
+
+	if (reset || eject) begin
+		length <= 0;
+		version <= 0;
+		valid_image <= 0;
+		rejected <= download;
+		pending_write <= 0;
+		writing <= 0;
+		was_loading <= 0;
+		end_of_tape <= 0;
+	end else begin
+		if (new_download) begin
+			length <= 0;
+			version <= 0;
+			valid_image <= 0;
+			rejected <= pending_write || writing;
+			pending_write <= 0;
+		end
+
+		if (mem_we) begin
+			pending_write <= 0;
+			writing <= 1;
+		end
+		if (writing && mem_ready) writing <= 0;
+
+		if (download && host_wr && (new_download || !rejected)) begin
+			// Check the full HPS offset BEFORE narrowing to 25 bits.
+			// Reject an entire oversized, non-sequential or unsupported image.
+			if ({5'b00000,host_addr} >= SIZE || host_addr[26:25] != 0 ||
+			    host_addr != {1'b0,expected_addr} || pending_write || writing ||
+			    (host_addr == 27'd12 && host_data > 8'd2)) begin
+				rejected <= 1;
+			end else begin
+				write_addr <= host_addr[24:0];
+				mem_din <= host_data;
+				pending_write <= 1;
+				length <= {1'b0,host_addr[24:0]} + 26'd1;
+				if (host_addr == 27'd12) version <= host_data[1:0];
+			end
+		end
+
+		// If the HPS ends download before the last DDR acknowledgement,
+		// drain that write before enabling reads or issuing autoplay.
+		if (was_loading && !loading) begin
+			valid_image <= !rejected && length > 26'd20;
+			autoplay <= !rejected && length > 26'd20 && !no_autoplay;
+		end
+		if (end_of_tape && !loading) valid_image <= 0;
+	end
+
+	if (restart) begin
+		position <= 0;
+		pending_read <= 0;
+		padded <= 0;
+	end else begin
+		if (mem_rd) pending_read <= 1;
+		if (fifo_wr) begin
+			if (padding) padded <= 1;
+			else begin
+				position <= position + 26'd1;
+				pending_read <= 0;
+			end
+		end
+	end
+end
 
 endmodule
