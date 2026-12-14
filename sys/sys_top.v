@@ -184,7 +184,37 @@ wire led_locked;
 `ifdef MISTER_CHAMELEON96
 // Bits 1/3 carry the two RF LEDs (yellow=video-active, blue=always-on) as
 // active-high like the other bits, so UIO_LEDS can still override them.
-assign LED = (led_overtake & led_state) | (~led_overtake & {1'b0, led_locked, 1'b0, ~led_p, 1'b1, ~led_d, HDMI_TX_DE, ~led_u});
+// HDMI startup diagnostics: existing Chameleon96 LEDs only.
+// This branch is diagnostic, not a TAP fix. No functional video, DDR,
+// reset, pin, PLL or HPS handshake changes are made here.
+// D5 (LED[0]): clk_sys heartbeat. D6 ([2]): HPS ACK observed.
+// D7 ([4]): platform reset deasserted. D8 ([6]): RAM1 command observed.
+// D9 ([1]): VSYNC heartbeat. D10 ([3]): HDMI pixel clock heartbeat.
+// Counters run in the corresponding signal's own clock domain.
+reg [24:0] diag_core_ticks = 0;
+reg diag_ack_seen = 0;
+reg diag_ram_seen = 0;
+always @(posedge clk_sys) begin
+	diag_core_ticks <= diag_core_ticks + 1'b1;
+	if (io_ack && gp_out[31]) diag_ack_seen <= 1'b1;
+end
+always @(posedge ram_clk) begin
+	if (ram_read || ram_write) diag_ram_seen <= 1'b1;
+end
+
+reg [25:0] diag_pixel_ticks = 0;
+reg [5:0] diag_frame_ticks = 0;
+reg diag_vs_d = 0;
+always @(posedge hdmi_tx_clk) begin
+	diag_pixel_ticks <= diag_pixel_ticks + 1'b1;
+	diag_vs_d <= HDMI_TX_VS;
+	if (HDMI_TX_VS && !diag_vs_d) diag_frame_ticks <= diag_frame_ticks + 1'b1;
+end
+
+// The outputs are visual indicators; no feedback into the video or HPS path.
+assign LED = {1'b0, diag_ram_seen, 1'b0, ~reset,
+              diag_pixel_ticks[25], diag_ack_seen,
+              diag_frame_ticks[5], diag_core_ticks[24]};
 `else
 //LEDs on de10-nano board
 assign LED = (led_overtake & led_state) | (~led_overtake & {1'b0,led_locked,1'b0, ~led_p, 1'b0, ~led_d, 1'b0, ~led_u});
