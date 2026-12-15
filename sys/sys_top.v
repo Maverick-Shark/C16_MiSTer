@@ -303,7 +303,14 @@ end
 
 // gp_in[31] = 0 - quick flag that FPGA is initialized (HPS reads 1 when FPGA is not in user mode)
 //                 used to avoid lockups while JTAG loading
-wire [31:0] gp_in = {1'b0, btn_user | btn[1], btn_osd | btn[0], io_dig, 7'd0, ~HDMI_TX_INT, io_ver, io_ack, io_wide, io_dout | io_dout_sys};
+`ifdef MISTER_CHAMELEON96
+// Diagnostic only: use previously zero GPI[27:21]. Keep the core magic,
+// ACK, data, button, I/O version and HDMI interrupt bits unchanged.
+wire [6:0] gpi_debug = {io_wait, vs_wait, rack, reset, reset_req, io_clk, io_strobe};
+`else
+wire [6:0] gpi_debug = 7'd0;
+`endif
+wire [31:0] gp_in = {1'b0, btn_user | btn[1], btn_osd | btn[0], io_dig, gpi_debug, ~HDMI_TX_INT, io_ver, io_ack, io_wide, io_dout | io_dout_sys};
 wire [31:0] gp_out;
 
 wire  [1:0] io_ver = 1; // 0 - obsolete. 1 - optimized HPS I/O. 2,3 - reserved for future.
