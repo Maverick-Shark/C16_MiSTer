@@ -744,7 +744,13 @@ reg  [7:0] write_data;
 wire       tap_cancel = reset || status[18];
 wire       host_byte = tap_download && ioctl_wr && !tap_cancel;
 wire       tap_wr = write_pending && tap_data_ready && !tap_cancel;
+`ifdef MISTER_CHAMELEON96
+// HPS_BUS[35] selects the file channel. A queued TAP byte may outlive that
+// selection while ram1 is stalled. Let UI/O and OSD commands proceed then.
+assign ioctl_wait = HPS_BUS[35] && (host_byte || write_pending);
+`else
 assign ioctl_wait = host_byte || write_pending;
+`endif
 
 wire [25:0] expected_addr = was_downloading ? tap_size : 26'd0;
 always @(posedge clk_sys) begin
@@ -808,11 +814,17 @@ always @(posedge clk_sys) begin
 	else if(tap_rd) read_pending <= 1;
 end
 
+// The bridge works in 64-bit words relative to the start of the tape.
+wire [28:0] tap_word_address;
 `ifdef MISTER_CHAMELEON96
-// 32 MiB of reserved DDR3L, plus room for the bridge's one-word read-ahead.
-localparam [31:0] TAP_DDR_BASE = 32'h14000000;
+// ram1 only. Use the VIC-20's 32 MiB slice in the HPS no-map reservation.
+// Pin the physical bank even for read-ahead. A two-beat burst starting at
+// the last word also needs the guard at physical 0x12000000..0x12000007.
+localparam [31:0] TAP_DDR_BASE = 32'h10000000;
+assign DDRAM_ADDR = {TAP_DDR_BASE[31:25], tap_word_address[21:0]};
 `else
 localparam [31:0] TAP_DDR_BASE = 32'h30000000;
+assign DDRAM_ADDR = TAP_DDR_BASE[31:3] + tap_word_address;
 `endif
 
 // Convert one-clock TAP byte requests to the bridge's toggle protocol.
@@ -847,12 +859,13 @@ ddram ddram
 	// Avalon waitrequest stalls an asserted command. Returning burst beats
 	// are independent of waitrequest after that command has been accepted.
 	.DDRAM_BUSY(DDRAM_BUSY && (DDRAM_RD || DDRAM_WE)),
+	.DDRAM_ADDR(tap_word_address),
 	.cache_rst(reset),
 
 	.wraddr(31'd0), .din(16'd0),
 	.we_req(unused_we_ack), .we_ack(unused_we_ack),
 
-	.rdaddr({TAP_DDR_BASE[31:25], tap_ddr_offset[24:3]}),
+	.rdaddr({7'd0, tap_ddr_offset[24:3]}),
 	.dout(tap_ddr_word),
 	.rom_din({8{tap_ddr_byte}}),
 	.rom_be(8'b1 << tap_ddr_offset[2:0]),
