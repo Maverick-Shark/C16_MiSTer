@@ -54,7 +54,7 @@ localparam [1:0] IDLE = 0, WRITE_CMD = 1, READ_CMD = 2, READ_DATA = 3;
 reg [1:0] state = IDLE;
 reg [27:0] request_addr = 0;
 reg [7:0] request_data = 0;
-reg [24:0] cache_tag = 0;
+reg [24:0] cache_tag = 0; // 28-bit byte offset / 8
 reg [63:0] cache_data = 0;
 reg cache_valid = 0;
 
@@ -73,7 +73,15 @@ wire address_ok = CONFIG_OK && ({4'b0000,addr} < SIZE);
 
 assign DDRAM_BURSTCNT = 8'd1;
 // Avalon port 1 addresses 64-bit words. Shift the base once, not the offset twice.
-assign DDRAM_ADDR = BASE[31:3] + {4'b0000,request_addr[27:3]};
+// The configured 32 MiB windows are aligned, so use direct concatenation.
+// Keep the general word-address addition for smaller custom windows.
+generate
+	if (BASE[24:0] == 0 && SIZE <= 32'h02000000) begin : aligned_window
+		assign DDRAM_ADDR = {BASE[31:25], request_addr[24:3]};
+	end else begin : arbitrary_window
+		assign DDRAM_ADDR = BASE[31:3] + {4'b0000,request_addr[27:3]};
+	end
+endgenerate
 assign DDRAM_BE = DDRAM_WE ? (8'd1 << request_addr[2:0]) : 8'hFF;
 assign DDRAM_RD = state == READ_CMD;
 assign DDRAM_WE = state == WRITE_CMD;

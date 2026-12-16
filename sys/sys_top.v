@@ -293,12 +293,20 @@ wire        io_ss2 = gp_outr[20];
 wire io_fpga     = ~io_ss1 & io_ss0;
 wire io_uio      = ~io_ss1 & io_ss2;
 
-reg  io_ack;
-reg  rack;
+reg  io_ack = 0;
+reg  rack = 0;
 wire io_strobe = ~rack & io_clk;
 
+`ifdef MISTER_CHAMELEON96
+// The core wait belongs to the FPGA file-transfer channel. Do not let a
+// stale tape wait stall system UIO or OSD, and do not bypass VSYNC waits.
+wire file_io_wait = io_wait & io_fpga;
+`else
+wire file_io_wait = io_wait;
+`endif
+
 always @(posedge clk_sys) begin
-	if(~(io_wait | vs_wait) | io_strobe) begin
+	if(~(file_io_wait | vs_wait) | io_strobe) begin
 		rack <= io_clk;
 		io_ack <= rack;
 	end
@@ -357,9 +365,9 @@ wire [7:0] fan_freq = fan_freq_sync2;
 wire [7:0] fan_duty = fan_duty_sync2;
 `endif
 
-reg [31:0] gp_outr;
+reg [31:0] gp_outr = 0;
 always @(posedge clk_sys) begin
-	reg [31:0] gp_outd;
+	reg [31:0] gp_outd = 0;
 	gp_outr <= gp_outd;
 	gp_outd <= gp_out;
 end
@@ -674,8 +682,8 @@ cyclonev_hps_interface_interrupts interrupts
 
 reg reset_req = 0;
 always @(posedge FPGA_CLK2_50) begin
-	reg [1:0] resetd, resetd2;
-	reg       old_reset;
+	reg [1:0] resetd = 0, resetd2 = 0;
+	reg       old_reset = 0;
 
 	//latch the reset
 	old_reset <= reset;
@@ -772,6 +780,7 @@ sysmem_lite sysmem
 
 	//DE10-nano has no reset signal on GPIO, so core has to emulate cold reset button.
 	.reset_hps_cold_req(btn_r),
+	.reset_hps_warm_req(1'b0), // No warm-reset requester in this wrapper.
 
 	//64-bit DDR3 RAM access
 	.ram1_clk(ram_clk),
@@ -843,6 +852,11 @@ ddr_svc ddr_svc
 	.ch0_data(alsa_readdata),
 	.ch0_req(alsa_req),
 	.ch0_ready(alsa_ready),
+`else
+	// A disabled request source must not float into the shared DDR scheduler.
+	.ch0_addr(29'd0),
+	.ch0_burst(8'd1),
+	.ch0_req(1'b0),
 `endif
 
 	.ch1_addr(pal_addr),
@@ -1197,7 +1211,15 @@ always @(posedge clk_pal) begin
 	old_vs1 <= hdmi_vs;
 	old_vs2 <= old_vs1;
 	
+`ifdef MISTER_CHAMELEON96
+	// Palette read is 128 words from LFB_BASE-4096. Do not underflow into
+	// Linux or emit an address outside physical DDR on an invalid LFB base.
+	if(~old_vs2 & old_vs1 & ~FB_FMT[2] & FB_FMT[1] & FB_FMT[0] & FB_EN &&
+	   LFB_EN && LFB_BASE >= 32'h10001000 && LFB_BASE < 32'h20000000)
+		pal_req <= ~pal_req;
+`else
 	if(~old_vs2 & old_vs1 & ~FB_FMT[2] & FB_FMT[1] & FB_FMT[0] & FB_EN) pal_req <= ~pal_req;
+`endif
 end
 
 /////////////////////////  HDMI output  /////////////////////////////////

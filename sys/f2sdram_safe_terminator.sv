@@ -125,8 +125,8 @@ reg  state_write = 1'b0;
 wire next_state_write;
 
 wire burst_write_start     = !state_write  && next_state_write;
-wire valid_write_data      = state_write && !waitrequest_master;
-wire burst_write_end       = state_write && (write_burstcounter == write_burstcount_latch - 1'd1);
+wire valid_write_data      = state_write && write_slave && !waitrequest_master;
+wire burst_write_end       = valid_write_data && (write_burstcounter == write_burstcount_latch - 1'd1);
 wire valid_non_burst_write = !state_write && write_slave && (burstcount_slave == 1) && !waitrequest_master;
 
 reg [BURSTCOUNT_WIDTH-1:0] write_burstcounter     = 0;
@@ -217,7 +217,7 @@ always_ff @(posedge clk) begin
 	if (write_terminating) begin
 		// Continue write transaction until the end
 		if (!waitrequest_master) write_terminate_counter <= write_terminate_counter + 1'd1;
-		if (write_terminate_counter == burstcount_latch - 1'd1) write_terminating <= 0;
+		if (!waitrequest_master && (write_terminate_counter == burstcount_latch - 1'd1)) write_terminating <= 0;
 	end
 end
 

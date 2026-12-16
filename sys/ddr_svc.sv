@@ -29,12 +29,12 @@ module ddr_svc
 	output [28:0] ram_addr,
 	input  [63:0] ram_readdata,
 	input         ram_read_ready,
-	output reg    ram_read,
+	output reg    ram_read = 0,
 	output [63:0] ram_writedata,
 	output  [7:0] ram_byteenable,
-	output reg    ram_write,
+	output reg    ram_write = 0,
 
-	output  [7:0] ram_bcnt,
+	output reg [7:0] ram_bcnt = 0,
 
 	input  [31:3] ch0_addr,
 	input   [7:0] ch0_burst,
@@ -59,49 +59,45 @@ assign ch1_data  = ram_q[1];
 assign ch0_ready = ready[0];
 assign ch1_ready = ready[1];
 
-reg  [7:0] ram_burst;
+reg  [7:0] ram_burst = 1;
 reg [63:0] ram_q[2];
-reg [31:3] ram_address;
+reg [31:3] ram_address = 0;
 reg  [1:0] ack = 0;
-reg  [1:0] ready;
+reg  [1:0] ready = 0;
 reg        state = 0;
 reg        ch = 0;
 
+// Latch one request, hold the command until accepted, then collect all
+// read beats independently of Avalon waitrequest. In particular a disabled
+// channel with req=ack=0 never starts a transaction.
 always @(posedge clk) begin
 	ready <= 0;
-	
-	if(!ram_waitrequest) begin
-		ram_read  <= 0;
-		ram_write <= 0;
+	ram_write <= 0;
+	if (ram_read && !ram_waitrequest) ram_read <= 0;
 
-		case(state)
-			0: if(ch0_req != ack[0]) begin
-					ack[0]      <= ch0_req;
-					ram_address <= ch0_addr;
-					ram_burst   <= ch0_burst;
-					ram_read    <= 1;
-					ch 			<= 0;
-					ram_bcnt    <= 8'hFF;
-					state       <= 1;
-				end
-				else if(ch1_req != ack[1]) begin
-					ack[1]      <= ch1_req;
-					ram_address <= ch1_addr;
-					ram_burst   <= ch1_burst;
-					ram_read    <= 1;
-					ch 			<= 1;
-					ram_bcnt    <= 8'hFF;
-					state       <= 1;
-				end 
-			1: begin
-					if(ram_read_ready) begin
-						ram_bcnt  <= ram_bcnt + 1'd1;
-						ram_q[ch] <= ram_readdata;
-						ready[ch] <= 1;
-						if ((ram_bcnt+2'd2) == ram_burst) state <= 0;
-					end
-				end
-		endcase
+	if (!state && !ram_read) begin
+		if (ch0_req != ack[0]) begin
+			ack[0] <= ch0_req;
+			ram_address <= ch0_addr;
+			ram_burst <= ch0_burst;
+			ram_read <= 1;
+			ch <= 0;
+			ram_bcnt <= 8'hFF;
+			state <= 1;
+		end else if (ch1_req != ack[1]) begin
+			ack[1] <= ch1_req;
+			ram_address <= ch1_addr;
+			ram_burst <= ch1_burst;
+			ram_read <= 1;
+			ch <= 1;
+			ram_bcnt <= 8'hFF;
+			state <= 1;
+		end
+	end else if (state && ram_read_ready && (!ram_read || !ram_waitrequest)) begin
+		ram_bcnt <= ram_bcnt + 1'd1;
+		ram_q[ch] <= ram_readdata;
+		ready[ch] <= 1;
+		if ((ram_bcnt + 8'd2) == ram_burst) state <= 0;
 	end
 end
 

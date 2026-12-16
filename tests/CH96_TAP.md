@@ -35,3 +35,23 @@ Three pre-commit static review passes: memory map/bounds; HPS handshakes
 and Avalon/FIFO sequencing; startup/reset and isolation from other RTL.
 Actual HDL simulator and Quartus unavailable in this review environment.
 A clean Quartus 17.1 build and hardware HDMI/OSD and TAP tests are mandatory.
+
+## Follow-up memory configuration repair
+
+The previous port failed HDMI/OSD on hardware; the working fa415ef baseline
+was reproducible. Keep the 32 MiB TAP region at 0x14000000 and the scaler
+and host framebuffer allocations unchanged. Repair explicitly disconnected
+ALSA channel inputs, startup state and DDR service read-response handling.
+Scope file-transfer backpressure to the FPGA file-transfer select only on
+Chameleon96; preserve VSYNC waits and ACK sequencing. Synchronize TAP DDR
+reset to match sysmem ram1 reset. Fix write-burst termination to require an
+accepted beat. This is a functional candidate, not an instrumented build.
+No PLL, pin assignments, scaler settings, clock rates or c1530 changes.
+
+Additional standalone test:
+```sh
+iverilog -g2012 -Wall -s tb_ddr_svc -o /tmp/tb_ddr_svc.vvp sys/ddr_svc.sv tests/tb_ddr_svc.sv
+vvp /tmp/tb_ddr_svc.vvp
+```
+This bench and the existing TAP regression bench have not been executed
+here (no HDL simulator or Quartus). No claim of HDMI or TAP hardware pass.

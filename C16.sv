@@ -739,6 +739,12 @@ localparam [31:0] TAPE_DDR_BASE = 32'h30000000;
 localparam [31:0] TAPE_DDR_SIZE = 32'h02000000;
 
 assign DDRAM_CLK = clk_sys;
+// Match sysmem's two-stage ram1 reset synchronization. The safe terminator
+// can take ownership of an outstanding command on the same sampling edge
+// that the byte bridge resets, rather than losing it a cycle earlier.
+(* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+reg [1:0] tap_ddr_reset = 2'b11;
+always @(posedge clk_sys) tap_ddr_reset <= {tap_ddr_reset[0], RESET};
 wire [24:0] tap_mem_addr;
 wire [7:0] tap_mem_din, tap_mem_dout, tap_data;
 wire tap_mem_rd, tap_mem_we, tap_mem_ready;
@@ -751,7 +757,7 @@ ddram #(.BASE(TAPE_DDR_BASE), .SIZE(TAPE_DDR_SIZE)) ddram
 (
 	// The platform reset owns the F2SDRAM interface. A C16-only reset
 	// cancels the tape operation but lets an outstanding DDR access finish.
-	.reset(RESET),
+	.reset(tap_ddr_reset[1]),
 	.DDRAM_CLK(DDRAM_CLK),
 	.DDRAM_BUSY(DDRAM_BUSY),
 	.DDRAM_BURSTCNT(DDRAM_BURSTCNT),
