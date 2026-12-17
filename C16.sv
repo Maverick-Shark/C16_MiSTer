@@ -270,11 +270,20 @@ wire        ioctl_wait;
 reg         ioctl_wait = 0;
 `endif
 wire [21:0] gamma_bus;
+`ifdef MISTER_CHAMELEON96
+// No HPS extension device. Keep the read mux on the core's reply.
+wire [35:0] ext_bus;
+assign ext_bus[32] = 1'b0;
+assign ext_bus[15:0] = 16'd0;
+`endif
 
 hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
 (
 	.clk_sys(clk_sys),
 	.HPS_BUS(HPS_BUS),
+`ifdef MISTER_CHAMELEON96
+	.EXT_BUS(ext_bus),
+`endif
 
 	.buttons(buttons),
 	.status(status),

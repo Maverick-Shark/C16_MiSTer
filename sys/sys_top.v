@@ -298,8 +298,13 @@ wire        io_ss2 = gp_outr[20];
 wire io_fpga     = ~io_ss1 & io_ss0;
 wire io_uio      = ~io_ss1 & io_ss2;
 
+`ifdef MISTER_CHAMELEON96
+reg  io_ack = 0;
+reg  rack = 0;
+`else
 reg  io_ack;
 reg  rack;
+`endif
 wire io_strobe = ~rack & io_clk;
 
 always @(posedge clk_sys) begin
@@ -362,9 +367,14 @@ wire [7:0] fan_freq = fan_freq_sync2;
 wire [7:0] fan_duty = fan_duty_sync2;
 `endif
 
+`ifdef MISTER_CHAMELEON96
+reg [31:0] gp_outr = 0;
+reg [31:0] gp_outd = 0;
+`else
 reg [31:0] gp_outr;
+reg [31:0] gp_outd;
+`endif
 always @(posedge clk_sys) begin
-	reg [31:0] gp_outd;
 	gp_outr <= gp_outd;
 	gp_outd <= gp_out;
 end
@@ -384,7 +394,12 @@ cyclonev_hps_interface_mpu_general_purpose h2f_gp
 	.gp_out(gp_out)
 );
 
+`ifdef MISTER_CHAMELEON96
+// Keep the clock mux on the scaler PLL until the host supplies a mode.
+reg [15:0] cfg = 0;
+`else
 reg [15:0] cfg;
+`endif
 reg        cfg_set      = 0;
 
 `ifdef MISTER_DEBUG_NOHDMI
@@ -429,6 +444,10 @@ reg        lowlat = 0;
 reg        cfg_done = 0;
 
 reg        vs_wait = 0;
+`ifdef MISTER_CHAMELEON96
+// Bound UIO_WAIT_VSYNC to 2^21 core clocks (about 74 ms) if VS stops.
+reg [20:0] vs_timeout = 0;
+`endif
 reg [11:0] vs_line = 0;
 
 reg        scaler_out = 0;
@@ -481,7 +500,13 @@ always@(posedge clk_sys) begin
 			has_cmd <= 1;
 			cmd <= io_din[7:0];
 			cnt <= 0;
+`ifdef MISTER_CHAMELEON96
+			// Waiting before UIO_SET_CONFIG would prevent the host from
+			// enabling the scaler that generates the first frame.
+			if(io_din[7:0] == 'h30 && scaler_out && !reset) vs_wait <= 1;
+`else
 			if(io_din[7:0] == 'h30) vs_wait <= 1;
+`endif
 			if(io_din[7:0] == 'h39) begin
 				aflt_rate <= 7056000;
 				acx  <= 4258969;
@@ -644,6 +669,13 @@ always@(posedge clk_sys) begin
 	if(vs_d0 == HDMI_TX_VS) vs_d1 <= vs_d0;
 
 	vs_d2 <= vs_d1;
+`ifdef MISTER_CHAMELEON96
+	if (vs_wait) vs_timeout <= vs_timeout + 1'd1;
+	else vs_timeout <= 0;
+	// Only release a vertical-sync wait. File-channel backpressure
+	// continues to gate io_ack independently in the handshake above.
+	if (reset || !io_uio || &vs_timeout) vs_wait <= 0;
+`endif
 	if(~vs_d2 & vs_d1) vs_wait <= 0;
 end
 
@@ -677,6 +709,22 @@ cyclonev_hps_interface_interrupts interrupts
 
 ///////////////////////////  RESET  ///////////////////////////////////
 
+`ifdef MISTER_CHAMELEON96
+// The platform reset already includes the host request in sysmem.
+// Keep the request independent so a transient HPS reset can deassert.
+reg [1:0] host_meta = 0, host_sync = 0, host_prev = 0;
+// The HPS can configure the display before the RAM startup timer
+// expires. Only an explicit host command should hold the HDMI PLL.
+reg reset_req = 1;
+always @(posedge FPGA_CLK2_50) begin
+	host_meta <= gp_out[31:30];
+	host_sync <= host_meta;
+	host_prev <= host_sync;
+	// Keep the last command across core-ID reads (00) and idle (11).
+	if (host_sync == 2'b01) reset_req <= 1;
+	if (host_sync == 2'b10 && host_prev == 2'b10) reset_req <= 0;
+end
+`else
 reg reset_req = 0;
 always @(posedge FPGA_CLK2_50) begin
 	reg [1:0] resetd, resetd2;
@@ -694,6 +742,7 @@ always @(posedge FPGA_CLK2_50) begin
 	resetd  <= gp_out[31:30];
 	resetd2 <= resetd;
 end
+`endif
 
 `ifdef PWM_CHAMELEON96
 ///////////////////////////  FAN PWM  ///////////////////////////////////
@@ -769,6 +818,9 @@ sysmem_lite sysmem
 (
 	//Reset/Clock
 	.reset_core_req(reset_req),
+`ifdef MISTER_CHAMELEON96
+	.reset_hps_warm_req(1'b0),
+`endif
 	.reset_out(reset),
 	.clock(clk_100m),
 `ifdef MISTER_CHAMELEON96
