@@ -30,7 +30,12 @@ module sys_top
 `endif
 
 	//////////// HDMI //////////
+`ifdef MISTER_CHAMELEON96
+	// HPS I2C2 must sample SCL at the TDA19988 pin, including clock stretching.
+	inout         HDMI_I2C_SCL,
+`else
 	output        HDMI_I2C_SCL,
+`endif
 	inout         HDMI_I2C_SDA,
 
 	output        HDMI_MCLK,
