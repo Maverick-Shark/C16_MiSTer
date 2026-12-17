@@ -186,7 +186,26 @@ wire led_d =  led_disk[1]  ? ~led_disk[0]  : ~(led_disk[0] | gp_out[29]);
 wire led_u = ~led_user;
 wire led_locked;
 
-`ifdef MISTER_CHAMELEON96
+`ifdef C16_CH96_DIAG
+// Status outputs only. D5 and D10 are independent clock heartbeats.
+// D6 records an acknowledged host word. D7 is the platform reset release.
+// D8 shows that the HPS enabled video. D9 counts real output VS edges.
+reg [24:0] diag_core = 0;
+reg diag_ack = 0;
+always @(posedge clk_sys) begin
+	diag_core <= diag_core + 1'd1;
+	if (io_ack && gp_outr[31]) diag_ack <= 1;
+end
+reg [25:0] diag_pixel = 0;
+reg [5:0] diag_frames = 0;
+reg diag_vs = 0;
+always @(posedge hdmi_tx_clk) begin
+	diag_pixel <= diag_pixel + 1'd1;
+	diag_vs <= HDMI_TX_VS;
+	if (!diag_vs && HDMI_TX_VS) diag_frames <= diag_frames + 1'd1;
+end
+assign LED = {1'b0, scaler_out, 1'b0, !reset, diag_pixel[25], diag_ack, diag_frames[5], diag_core[24]};
+`elsif MISTER_CHAMELEON96
 // Bits 1/3 carry the two RF LEDs (yellow=video-active, blue=always-on) as
 // active-high like the other bits, so UIO_LEDS can still override them.
 assign LED = (led_overtake & led_state) | (~led_overtake & {1'b0, led_locked, 1'b0, ~led_p, 1'b1, ~led_d, HDMI_TX_DE, ~led_u});
@@ -278,7 +297,14 @@ end
 
 // gp_in[31] = 0 - quick flag that FPGA is initialized (HPS reads 1 when FPGA is not in user mode)
 //                 used to avoid lockups while JTAG loading
-wire [31:0] gp_in = {1'b0, btn_user | btn[1], btn_osd | btn[0], io_dig, 7'd0, ~HDMI_TX_INT, io_ver, io_ack, io_wide, io_dout | io_dout_sys};
+`ifdef C16_CH96_DIAG
+// GPI[27:21] are reserved by the Chameleon96 main app. The separate
+// core identification response when GPO[31] is low remains unchanged.
+wire [6:0] gp_status = {io_wait, vs_wait, rack, reset, reset_req, io_clk, scaler_out};
+`else
+wire [6:0] gp_status = 7'd0;
+`endif
+wire [31:0] gp_in = {1'b0, btn_user | btn[1], btn_osd | btn[0], io_dig, gp_status, ~HDMI_TX_INT, io_ver, io_ack, io_wide, io_dout | io_dout_sys};
 wire [31:0] gp_out;
 
 wire  [1:0] io_ver = 1; // 0 - obsolete. 1 - optimized HPS I/O. 2,3 - reserved for future.
