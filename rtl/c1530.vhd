@@ -21,6 +21,7 @@ port(
 	wav_mode        : in std_logic;   -- 1 for wav mode, 0 for tap mode
 	tap_version     : in std_logic_vector(1 downto 0);   -- tap file version (0-2)
 
+	host_tap_eof    : in std_logic; -- final look-ahead byte is in the FIFO
 	host_tap_in     : in std_logic_vector(7 downto 0);  -- 8bits fifo input
 	host_tap_wrreq  : in std_logic;                     -- set to 1 for 1 clk32 to write 1 word
 	tap_fifo_wrfull : out std_logic;                    -- do not write when fifo tap_fifo_full = 1
@@ -49,9 +50,9 @@ signal wave_len            : std_logic_vector(23 downto 0);
 signal tap_fifo_do    : std_logic_vector(7 downto 0);
 signal tap_fifo_rdreq : std_logic;
 signal tap_fifo_empty : std_logic;
+signal wait_for_byte  : std_logic;
 signal get_24bits_len : std_logic;
 signal start_bytes    : std_logic_vector(7 downto 0);
-signal initial_delay  : std_logic;
 signal skip_bytes     : std_logic;
 signal playing        : std_logic;  -- 1 = tap or wav file is playing
 
@@ -85,6 +86,22 @@ port map(
 	full	 => tap_fifo_wrfull
 );
 
+-- The registered FIFO needs a byte available behind the one at q.
+-- Wait only at a pop boundary so an in-progress pulse can keep timing.
+wait_for_byte <= '1' when tap_fifo_empty='1' and host_tap_eof='0' and skip_bytes='0' and
+	((tap_player_tick_cnt="011111" and wave_cnt=wave_len-1) or
+	 (get_24bits_len='1' and tap_player_tick_cnt(0)='1')) else '0';
+
+-- Track the inactive inputs while the FIFO is being reset. Otherwise the
+-- first sample after mounting can be mistaken for an EAR or motor edge.
+process(clk32)
+begin
+	if rising_edge(clk32) then
+		ear_inputD <= ear_input;
+		cass_motor_D <= cass_motor;
+	end if;
+end process;
+
 process(clk32, restart_tape)
 begin
 
@@ -98,7 +115,10 @@ begin
 		wave_cnt <= (others => '0');
 		get_24bits_len <= '0';
 		osd_play_stop_toggleD <= '0';
-		initial_delay <= '1';
+		playing <= '0';
+		ear_input_detected <= '0';
+		ear_autostop_counter <= (others => '0');
+		motor_counter <= (others => '0');
 
 		tap_fifo_rdreq <='0';
 		tap_fifo_error <='0'; -- run out of data
@@ -116,7 +136,6 @@ begin
 		end if;
 
 		-- detect EAR input
-		ear_inputD <= ear_input;
 		if ear_inputD /= ear_input then
 			ear_input_detected <= '1';
 			ear_autostop_counter <= autostop_time;
@@ -137,7 +156,6 @@ begin
 		end if;
 
 		-- simulate tape motor momentum
-		cass_motor_D <= cass_motor;
 		if cass_motor_D /= cass_motor then
 			motor_counter <= to_unsigned(10*32000, motor_counter'length);
 		elsif motor_counter /= 0 then
@@ -148,7 +166,7 @@ begin
 
 		playing <= (not motor) and (not sense) and (not ear_input_detected);  -- cass_motor and sense are low active
 
-		if playing = '0' and ear_input_detected = '0' then
+		if playing = '0' and wav_mode = '1' and ear_input_detected = '0' then
 			cass_read <= '1';
 		end if;	
 
@@ -180,16 +198,15 @@ begin
 
 		-- tap player
 
-		tap_player_tick_cnt <= tap_player_tick_cnt + '1';
+		if playing = '1' and wav_mode = '0' and wait_for_byte = '0' then
 
-		if (playing = '1') and (wav_mode = '0') then
-
---			if ((tap_player_tick_cnt = "100000") and (skip_bytes = '0')) then -- divide by 33
+			-- Preserve pulse polarity and timing over a motor stop or pause.
+			tap_player_tick_cnt <= tap_player_tick_cnt + '1';
 			if ((tap_player_tick_cnt = "011111") and (skip_bytes = '0')) then -- divide by 32
 
 				-- square wave period (1/2 duty cycle not mandatory, only falling edge matter)
 				if tap_version(1) = '0' then
-					if wave_cnt > '0' & wave_len(10 downto 1) then
+					if wave_cnt >= ('0' & wave_len(23 downto 1)) then
 						cass_read <= '1';
 					else
 						cass_read <= '0';
@@ -209,15 +226,14 @@ begin
 					else
 						tap_fifo_rdreq <= '1';
 						if tap_fifo_do = x"00" then
-							wave_len <= x"000100"; -- interpret data x00 for tap version 0
+							wave_len <= x"000800"; -- v0 overflow is 256 groups of 8 ticks
 							get_24bits_len <= tap_version(0) or tap_version(1);
 						else
 							wave_len <= '0'&x"000" & tap_fifo_do & "000";
-							initial_delay <= '0';
 						end if;
 					end if;
 				end if;
-			end if; -- tap_player_tick_cnt = "100000"
+			end if; -- one timer tick
 
 			-- catch 24bits wave_len for data x00 in tap version 1,2
 			if (get_24bits_len = '1' ) and (skip_bytes = '0') and (tap_player_tick_cnt(0) = '1') then
@@ -231,8 +247,10 @@ begin
 				else
 					tap_fifo_rdreq <= '1';
 					wave_len <= tap_fifo_do & wave_len(23 downto 8);
-					if initial_delay = '1' then
-						wave_len <= x"000004";
+					-- The first interval can itself be extended. Decode all
+					-- three bytes and reject a zero-length interval.
+					if tap_player_tick_cnt = "000101" and tap_fifo_do = x"00" and wave_len(23 downto 8) = x"0000" then
+						tap_fifo_error <= '1';
 					end if;
 				end if;
 
@@ -249,6 +267,7 @@ begin
 					start_bytes <= start_bytes + X"01";
 				else
 					skip_bytes <= '0';
+					tap_player_tick_cnt <= (others => '0');
 				end if;
 			end if;
 

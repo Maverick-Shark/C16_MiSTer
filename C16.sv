@@ -915,6 +915,11 @@ c1530 c1530
 	.wav_mode(0),
 	.tap_version(tap_version),
 
+`ifdef MISTER_CHAMELEON96
+	.host_tap_eof(tap_play_addr > tap_size),
+`else
+	.host_tap_eof(1'b1),
+`endif
 	.host_tap_in(tap_data),
 	.host_tap_wrreq(tap_wrreq),
 	.tap_fifo_wrfull(tap_wrfull),
