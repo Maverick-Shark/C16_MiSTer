@@ -99,9 +99,20 @@ parameter CONF_STR = {
 wire clk_sys;
 wire locked;
 
+`ifdef MISTER_CHAMELEON96
+// clk_sys clocks the HPS command handshake. Its PLL must start independently
+// of the HPS core reset, which is released through that same interface.
+reg [7:0] pll_startup = 8'hff;
+always @(posedge CLK_50M) pll_startup <= {pll_startup[6:0], 1'b0};
+wire pll_reset = pll_startup[7];
+`endif
+
 pll pll
 (
 	.refclk(CLK_50M),
+`ifdef MISTER_CHAMELEON96
+	.rst(pll_reset),
+`endif
 	.outclk_0(clk_sys),
 	.outclk_1(CLK_VIDEO),
 	.reconfig_to_pll(reconfig_to_pll),
@@ -119,7 +130,11 @@ reg  [31:0] cfg_data;
 pll_cfg pll_cfg
 (
 	.mgmt_clk(CLK_50M),
+`ifdef MISTER_CHAMELEON96
+	.mgmt_reset(pll_reset),
+`else
 	.mgmt_reset(0),
+`endif
 	.mgmt_waitrequest(cfg_waitrequest),
 	.mgmt_read(0),
 	.mgmt_readdata(),
@@ -133,6 +148,61 @@ pll_cfg pll_cfg
 reg c16_pal;
 always @(posedge clk_sys) c16_pal <= pal;
 
+`ifdef MISTER_CHAMELEON96
+// The generated PLL already boots in PAL (K=343828281). Rewriting it
+// during HPS startup can interrupt the clock used to acknowledge UIO.
+reg [2:0] pal_sync = 3'b111;
+reg [1:0] lock_sync = 0, reset_sync = 2'b11;
+reg active_pal = 1, target_pal = 1;
+localparam [2:0] PLL_IDLE = 0, PLL_MODE = 1, PLL_GAP1 = 2,
+                 PLL_K = 3, PLL_GAP2 = 4, PLL_APPLY = 5, PLL_WAIT = 6;
+reg [2:0] pll_state = PLL_IDLE;
+
+always @(posedge CLK_50M) begin
+	pal_sync   <= {pal_sync[1:0], c16_pal};
+	lock_sync  <= {lock_sync[0], locked};
+	reset_sync <= {reset_sync[0], RESET};
+
+	// Finish an accepted sequence with a single latched target. If the
+	// user switches standards again, service the latest mode after lock.
+	if (pll_state == PLL_IDLE) begin
+		if (lock_sync[1] && !reset_sync[1] && !cfg_waitrequest &&
+		    pal_sync[2] == pal_sync[1] && pal_sync[2] != active_pal) begin
+			target_pal <= pal_sync[2];
+			pll_state <= PLL_MODE;
+		end
+	end else if (!cfg_waitrequest) begin
+		case (pll_state)
+			PLL_MODE:  pll_state <= PLL_GAP1;
+			PLL_GAP1:  pll_state <= PLL_K;
+			PLL_K:     pll_state <= PLL_GAP2;
+			PLL_GAP2:  pll_state <= PLL_APPLY;
+			PLL_APPLY: pll_state <= PLL_WAIT;
+			PLL_WAIT: if (lock_sync[1]) begin
+				active_pal <= target_pal;
+				pll_state <= PLL_IDLE;
+			end
+			default: pll_state <= PLL_IDLE;
+		endcase
+	end
+end
+
+// Keep address, data and write stable until the management port accepts.
+always @* begin
+	cfg_write = 1'b1;
+	cfg_address = 0;
+	cfg_data = 0;
+	case (pll_state)
+		PLL_MODE:  cfg_address = 0;
+		PLL_K: begin
+			cfg_address = 7;
+			cfg_data = target_pal ? 32'd343828281 : 32'd702807832;
+		end
+		PLL_APPLY: cfg_address = 2;
+		default:   cfg_write = 1'b0;
+	endcase
+end
+`else
 always @(posedge CLK_50M) begin
 	reg pald = 0, pald2 = 0;
 	reg [2:0] state = 0;
@@ -164,6 +234,7 @@ always @(posedge CLK_50M) begin
 		endcase
 	end
 end
+`endif
 
 /////////////////  HPS  ///////////////////////////
 
