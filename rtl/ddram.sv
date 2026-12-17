@@ -49,7 +49,14 @@ module ddram
 
 assign DDRAM_BURSTCNT = 1;
 assign DDRAM_BE       = (8'd1<<ram_address[2:0]) | {8{ram_read}};
+`ifdef MISTER_CHAMELEON96
+// ram1 is word-addressed. Only the low 25 byte-address bits come from
+// the tape. A single-beat access cannot prefetch beyond 0x11FFFFFF.
+localparam [31:0] TAP_BASE = 32'h10000000;
+assign DDRAM_ADDR     = {TAP_BASE[31:25], ram_address[24:3]};
+`else
 assign DDRAM_ADDR     = {4'b0011, ram_address[27:3]}; // RAM at 0x30000000
+`endif
 assign DDRAM_RD       = ram_read;
 assign DDRAM_DIN      = ram_cache;
 assign DDRAM_WE       = ram_write;
