@@ -176,7 +176,8 @@ wire [10:0] ps2_key;
 wire        ioctl_download;
 wire  [7:0] ioctl_index;
 wire        ioctl_wr;
-wire [24:0] ioctl_addr;
+wire [26:0] ioctl_byte_addr;
+wire [24:0] ioctl_addr = ioctl_byte_addr[24:0];
 wire  [7:0] ioctl_dout;
 wire        forced_scandoubler;
 
@@ -192,7 +193,11 @@ wire        sd_buff_wr;
 wire  [1:0] img_mounted;
 wire        img_readonly;
 wire [31:0] img_size;
+`ifdef MISTER_CHAMELEON96
+wire        ioctl_wait;
+`else
 reg         ioctl_wait = 0;
+`endif
 wire [21:0] gamma_bus;
 
 hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
@@ -211,7 +216,7 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
 	.ioctl_download(ioctl_download),
 	.ioctl_index(ioctl_index),
 	.ioctl_wr(ioctl_wr),
-	.ioctl_addr(ioctl_addr),
+	.ioctl_addr(ioctl_byte_addr),
 	.ioctl_dout(ioctl_dout),
 	.ioctl_wait(ioctl_wait),
 
@@ -727,6 +732,94 @@ assign USER_OUT[6] = 1;
 ///////////////////////////////////////////////////
 
 assign DDRAM_CLK = clk_sys;
+wire       cass_io_sel = (c16_addr[15:4] == 12'hFD1);
+wire [7:0] cass_dout = {5'b11111, ~cass_io_sel | (~tape_adc_act & cass_sense), 2'b11};
+
+wire       cass_sense;
+wire       key_play;
+
+`ifdef MISTER_CHAMELEON96
+// Keep cassette traffic on ram1. Latch each host byte before the next
+// HPS word can change its address or data, including at a block boundary.
+wire tap_download = ioctl_download && load_tap;
+wire eject = reset || status[18];
+wire host_byte = tap_download && ioctl_wr && !eject;
+reg downloading = 0, rejected = 0, write_pending = 0;
+reg [24:0] write_addr;
+reg [7:0] write_data;
+reg [1:0] tap_version;
+reg [25:0] tap_size = 0, tap_play_addr = 0;
+reg tap_loaded = 0, tap_autoplay = 0, reading = 0;
+wire tap_finish, tap_wrfull, tap_data_ready;
+wire [7:0] ram_byte;
+wire tap_wr = write_pending && tap_data_ready && !eject;
+
+// Backpressure applies only to the selected HPS file channel.
+assign ioctl_wait = HPS_BUS[35] && !eject && (host_byte || write_pending);
+always @(posedge clk_sys) begin
+	downloading <= tap_download;
+	tap_autoplay <= 0;
+	if (eject) begin
+		tap_loaded <= 0;
+		tap_size <= 0;
+		write_pending <= 0;
+		rejected <= tap_download;
+	end else begin
+		if (tap_wr) write_pending <= 0;
+		if (tap_download && !downloading) begin
+			tap_loaded <= 0;
+			tap_size <= 0;
+			rejected <= 0;
+		end
+		if (host_byte && (!downloading || !rejected)) begin
+			// Reject gaps and overflow before truncating to 25 address bits.
+			if (|ioctl_byte_addr[26:25] || ioctl_byte_addr != (downloading ? {1'b0,tap_size} : 27'd0)
+			    || (write_pending && !tap_wr) || (ioctl_addr == 12 && ioctl_dout > 2)) begin
+				rejected <= 1;
+			end else begin
+				write_data <= ioctl_dout;
+				write_addr <= ioctl_addr;
+				write_pending <= 1;
+				tap_size <= {1'b0,ioctl_addr} + 1'd1;
+				if (ioctl_addr == 12) tap_version <= ioctl_dout[1:0];
+			end
+		end
+		if (downloading && !tap_download && !rejected && tap_size > 20) begin
+			tap_loaded <= 1;
+			tap_autoplay <= !status[10];
+		end else if (tap_finish) tap_loaded <= 0;
+	end
+end
+
+// The FIFO has a registered output. Append one local look-ahead byte
+// and let the decoder consume the tail, even when the motor is stopped.
+wire tap_reset = eject || tap_download || !tap_loaded;
+wire fill = !tap_reset && !write_pending && tap_data_ready && !tap_wrfull;
+wire tap_rd = fill && !reading && tap_play_addr < tap_size;
+wire padding = tap_play_addr == tap_size;
+wire tap_wrreq = fill && (reading || padding);
+wire [7:0] tap_data = padding ? 8'd0 : ram_byte;
+always @(posedge clk_sys) begin
+	if (tap_reset) begin
+		tap_play_addr <= 0;
+		reading <= 0;
+	end else if (tap_wrreq) begin
+		tap_play_addr <= tap_play_addr + 1'd1;
+		reading <= 0;
+	end else if (tap_rd) reading <= 1;
+end
+
+ddram ddram
+(
+	.*,
+	.addr({3'd0, tap_wr ? write_addr : tap_play_addr[24:0]}),
+	.dout(ram_byte),
+	.din(write_data),
+	.we(tap_wr),
+	.rd(tap_rd),
+	.ready(tap_data_ready)
+);
+`else
 ddram ddram
 (
 	.*,
@@ -757,9 +850,6 @@ always @(posedge clk_sys) begin
 	end
 end
 
-wire       cass_io_sel = (c16_addr[15:4] == 12'hFD1);
-wire [7:0] cass_dout = {5'b11111, ~cass_io_sel | (~tape_adc_act & cass_sense), 2'b11};
-
 reg        tap_rd;
 wire       tap_finish;
 reg [24:0] tap_play_addr;
@@ -770,8 +860,6 @@ wire       tap_reset = reset | (ioctl_download & load_tap) | status[18] | tap_fi
 reg        tap_wrreq;
 wire       tap_wrfull;
 wire       tap_loaded = (tap_play_addr < tap_last_addr);
-wire       cass_sense;
-wire       key_play;
 reg        tap_autoplay = 0;
 
 always @(posedge clk_sys) begin
@@ -808,6 +896,8 @@ always @(posedge clk_sys) begin
 	end
 end
 
+`endif
+
 reg [26:0] act_cnt;
 always @(posedge clk_sys) act_cnt <= act_cnt + (cass_sense ? 4'd1 : 4'd8);
 wire tape_led = tap_loaded && (act_cnt[26] ? ((cass_sense | ~cass_motor) && act_cnt[25:18] > act_cnt[7:0]) : act_cnt[25:18] <= act_cnt[7:0]);
@@ -840,6 +930,10 @@ c1530 c1530
 );
 
 wire tape_adc, tape_adc_act;
+`ifdef MISTER_CHAMELEON96
+// There is no analogue cassette ADC on this board.
+assign {tape_adc, tape_adc_act} = 2'b00;
+`else
 ltc2308_tape #(.CLK_RATE(28375168)) ltc2308_tape
 (
   .clk(clk_sys),
@@ -847,5 +941,6 @@ ltc2308_tape #(.CLK_RATE(28375168)) ltc2308_tape
   .dout(tape_adc),
   .active(tape_adc_act)
 );
+`endif
 
 endmodule

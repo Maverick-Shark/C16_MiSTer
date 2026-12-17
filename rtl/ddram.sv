@@ -47,16 +47,65 @@ module ddram
 	output        ready        // dout is valid. Ready to accept new read/write.
 );
 
-assign DDRAM_BURSTCNT = 1;
-assign DDRAM_BE       = (8'd1<<ram_address[2:0]) | {8{ram_read}};
 `ifdef MISTER_CHAMELEON96
 // ram1 is word-addressed. Only the low 25 byte-address bits come from
 // the tape. A single-beat access cannot prefetch beyond 0x11FFFFFF.
 localparam [31:0] TAP_BASE = 32'h10000000;
-assign DDRAM_ADDR     = {TAP_BASE[31:25], ram_address[24:3]};
+localparam [1:0] IDLE = 0, WRITE = 1, READ = 2, RESPONSE = 3;
+reg [1:0] state = IDLE;
+reg [24:0] offset;
+reg [7:0] write_byte, read_byte;
+reg [63:0] cache;
+reg valid = 0, discard = 0;
+
+assign DDRAM_ADDR     = {TAP_BASE[31:25], offset[24:3]};
+assign DDRAM_BURSTCNT = 8'd1;
+assign DDRAM_RD       = state == READ;
+assign DDRAM_WE       = state == WRITE;
+assign DDRAM_BE       = DDRAM_WE ? (8'd1 << offset[2:0]) : 8'hff;
+assign DDRAM_DIN      = {8{write_byte}};
+assign ready          = state == IDLE && !reset;
+assign dout           = read_byte;
+
+always @(posedge DDRAM_CLK) begin
+	// A core reset cancels the caller, but the port must finish any
+	// outstanding Avalon transaction before accepting a new one.
+	if (reset) begin
+		valid <= 0;
+		discard <= 1;
+	end
+
+	case (state)
+		IDLE: if (!reset && (we || rd)) begin
+			discard <= 0;
+			offset <= addr[24:0];
+			if (we) begin
+				write_byte <= din;
+				valid <= 0;
+				state <= WRITE;
+			end else if (valid && offset[24:3] == addr[24:3]) begin
+				read_byte <= cache[{addr[2:0], 3'b000} +: 8];
+			end else begin
+				valid <= 0;
+				state <= READ;
+			end
+		end
+		WRITE: if (!DDRAM_BUSY) state <= IDLE;
+		READ:  if (!DDRAM_BUSY) state <= RESPONSE;
+		RESPONSE: ; // read data may return while the command port is busy
+	endcase
+
+	if (DDRAM_DOUT_READY && (state == RESPONSE || (state == READ && !DDRAM_BUSY))) begin
+		cache <= DDRAM_DOUT;
+		read_byte <= DDRAM_DOUT[{offset[2:0], 3'b000} +: 8];
+		valid <= !reset && !discard;
+		state <= IDLE;
+	end
+end
 `else
+assign DDRAM_BURSTCNT = 1;
+assign DDRAM_BE       = (8'd1<<ram_address[2:0]) | {8{ram_read}};
 assign DDRAM_ADDR     = {4'b0011, ram_address[27:3]}; // RAM at 0x30000000
-`endif
 assign DDRAM_RD       = ram_read;
 assign DDRAM_DIN      = ram_cache;
 assign DDRAM_WE       = ram_write;
@@ -126,5 +175,7 @@ begin
 		end
 	end
 end
+
+`endif
 
 endmodule
