@@ -51,7 +51,11 @@ module psram #(
     // not met on paper. Half a period later the device sees ~T/2 setup and
     // hold. CE# still brackets the same SCLK edges, so the frame and the read
     // capture are unchanged.
-    parameter integer NEG_LAUNCH   = 0
+    parameter integer NEG_LAUNCH   = 0,
+    // BURST: 4-byte reads (`rd4`) and early delivery of EVERY read byte: qvalid pulses
+    // once per byte, with its index on qidx. 0 keeps the original behaviour (qvalid on
+    // byte reads only) and ignores `rd4`. Used by psram_pair.sv.
+    parameter integer BURST        = 0
 ) (
     input clk,
     input reset,
@@ -75,8 +79,13 @@ module psram #(
     // BYTE read is captured, with the byte on qbyte (combinational). dout and
     // ready still follow at the end of the frame (drain), as before.
     output qvalid,
-    output [7:0] qbyte
+    output [7:0] qbyte,
+    // BURST=1 only. rd4, with rd: read 4 bytes from {addr[22:2],2'b00} (wtbt ignored);
+    // they never cross a 1 KB page, which the chip allows only up to 84 MHz. dout gets the first two.
+    input rd4,
+    output [1:0] qidx
 );
+    wire rd4_i = (BURST != 0) ? rd4 : 1'b0;       // unconnected in cores without bursts
 
     // pad drive: rising-edge registers, optionally re-launched on the falling
     // edge (see NEG_LAUNCH)
@@ -176,6 +185,7 @@ module psram #(
     reg framer = 1'b0;
     reg fend = 1'b0;
     reg fword = 1'b0;
+    reg fquad = 1'b0;
 
     reg [7:0] s_cmd = 8'h00;
     reg [23:0] raddr = 24'h0;
@@ -234,7 +244,7 @@ module psram #(
     // How many nibbles the frame returns.
     function automatic [6:0] cap_count(input [1:0] op);
         case (op)
-            RD2:  cap_count = fword ? 7'd4 : 7'd2;
+            RD2:  cap_count = fquad ? 7'd8 : fword ? 7'd4 : 7'd2;
             default: cap_count = 7'd0;
         endcase
     endfunction
@@ -365,6 +375,7 @@ module psram #(
             old_we <= 1'b0;
             old_init <= 1'b0;
             fword <= 1'b0;
+            fquad <= 1'b0;
             fpcnt <= 7'd0;
             sio_q <= 4'h0;
         end else begin
@@ -448,8 +459,12 @@ module psram #(
                     // framer/fend alone lets a host sample dout too early.
                     if (~framer && ~fend) begin
                         if (rd && ~old_rd) begin
-                            fword <= (wtbt == 2'b11);
-                            if (wtbt == 2'b11)
+                            fword <= (wtbt == 2'b11) | rd4_i;
+                            fquad <= rd4_i;
+                            if (rd4_i)
+                                frame_go(RD2, 24, 8'heb,
+                                         {1'b0,addr[22:2],2'b00}, 8'h0, 8'h0);
+                            else if (wtbt == 2'b11)
                                 frame_go(RD2, 20, 8'heb,
                                          {1'b0,addr[22:1],1'b0}, 8'h0, 8'h0);
                             else
@@ -511,10 +526,13 @@ module psram #(
     endtask
 
     reg [3:0]  rnib [0:3];
-    reg [1:0]  nidx = 2'd0;
+    reg [2:0]  nidx = 3'd0;
+    reg [3:0]  nprev = 4'h0;          // the nibble before cap_tap
 
-    assign qvalid = cap_en_fire & (nidx == 2'd1) & ~fword & (fop == RD2);
-    assign qbyte  = {rnib[0], cap_tap};
+    assign qvalid = (BURST != 0) ? cap_en_fire & nidx[0] & (fop == RD2)
+                                 : cap_en_fire & (nidx == 3'd1) & ~fword & (fop == RD2);
+    assign qbyte  = (BURST != 0) ? {nprev, cap_tap} : {rnib[0], cap_tap};
+    assign qidx   = nidx[2:1];
 
     always @(posedge clk or posedge reset) begin
         if (reset) begin
@@ -522,13 +540,15 @@ module psram #(
             rnib[1] <= 4'h0;
             rnib[2] <= 4'h0;
             rnib[3] <= 4'h0;
-            nidx    <= 2'd0;
+            nidx    <= 3'd0;
+            nprev   <= 4'h0;
         end else begin
             if (cap_en_fire) begin
-                rnib[nidx] <= cap_tap;
-                nidx <= nidx + 2'd1;
+                if (!nidx[2]) rnib[nidx[1:0]] <= cap_tap;
+                nprev <= cap_tap;
+                nidx <= nidx + 3'd1;
             end else begin
-                nidx <= 2'd0;   // idle -> ready for the next read frame
+                nidx <= 3'd0;   // idle -> ready for the next read frame
             end
         end
     end

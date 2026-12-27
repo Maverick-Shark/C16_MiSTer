@@ -1,0 +1,4 @@
+# For cores whose PSRAM PLL is reconfigurable (pll_cfg): phase stepper through pll_cfg and the
+# on-board phase step check. Opt-in, besides psram.qip; remove any rtl/ copies from the core.
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) psram_dps_mgmt.sv ]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) phase_probe.sv ]

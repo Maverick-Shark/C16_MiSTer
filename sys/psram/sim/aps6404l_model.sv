@@ -229,7 +229,7 @@ module aps6404l_model #(
             sio_en  <= 1'b1;
             sio_drv <= rnib[0] ? mem[baddr[22:0]][3:0]
                                : mem[baddr[22:0]][7:4];
-            if (rnib == 3'd1) baddr <= baddr + 1;
+            if (rnib[0]) baddr <= baddr + 1;      // after every byte (bursts)
             rnib <= rnib + 3'd1;
         end else begin
             sio_en <= 1'b0;

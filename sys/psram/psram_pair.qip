@@ -1,0 +1,2 @@
+# Both chips in lockstep as one 16-bit memory with bursts. Opt-in, besides psram.qip.
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) psram_pair.sv ]

@@ -11,6 +11,8 @@ here. Reference integration: `Amstrad_MiSTer_ch96` (`rtl/ram_bridge.sv`).
 | `psram_cal3.sv` | calibration of both chips (or chip 1 only, `CHIPS=1`): write a pattern, sweep the capture phase, pick the centre of the common eye; owns both host ports while `busy` |
 | `psram_dps.sv` | one-step driver for the PLL dynamic phase shift ports (scanclk domain) |
 | `psram.qip` | the three files above, for Quartus |
+| `psram_pair.sv`, `psram_pair.qip` | opt-in: both chips in lockstep as one 16-bit, 16 MB memory (one byte lane each) with 1, 2 and 4 word reads |
+| `psram_dps_mgmt.sv`, `phase_probe.sv`, `psram_reconf.qip` | opt-in, for a reconfigurable PLL: phase stepper through `pll_cfg`, and the on-board check that phase steps work |
 | `psram_place.tcl` | `psram_place` procedure: fixed placement of the pad-facing registers (read capture and CE#/SIO/OE drivers) |
 | `psram_place_check.tcl` | post-flow check of that placement (fails the compile if it did not apply) and read-capture skew report |
 | `sim/aps6404l_model.sv` | behavioural chip model (SPI/QPI, reset, mode survives reload, pad delays, tSP/tHD monitors) |
@@ -83,7 +85,27 @@ Defaults keep the original behaviour. Opt in per core and re-simulate.
 | `NEG_LAUNCH` | 0 | re-register CE#/SIO on the falling edge (experimental, loses calibration in sim) |
 | outputs `qvalid`/`qbyte` | - | early byte result, the cycle its last nibble is captured; leave unconnected if unused |
 
+| `BURST` | 0 | 1: `rd4` reads 4 bytes, `qvalid`/`qbyte` for every byte with its index on `qidx` (used by `psram_pair`) |
+
+`psram_dps_mgmt.sv`: `PERIOD_STEPS` = 2*S makes an up step from 2*S-1 down steps. The Minimig
+PLL needs it: its up steps do not advance the phase (FINDINGS §40).
+
 `psram_cal3.sv`: `CHIPS` = 2 (both chips) or 1 (chip 1 only).
+
+## Lockstep pair (`psram_pair.sv`)
+
+Simulated at 141.876 MHz with `sim/tb_psram_pair.sv`, clocks from the edge that takes the strobe:
+
+| | C = 0..1 | C = 2..3 | C = 4 |
+|---|---|---|---|
+| word registered (16-bit read, first word of a burst) | 19 | 20 | 21 |
+| each further word | +2 | +2 | +2 |
+| busy: read 1 / 2 / 4 words | 22 / 24 / 28 | 24 / 26 / 30 | 26 / 28 / 32 |
+| busy: write 1 / 2 words | 13 / 15 | 13 / 15 | 13 / 15 |
+
+Bursts start at their aligned address (a linear burst cannot wrap, and may cross a 1 KB page only
+up to 84 MHz); the client rotates the words if it needs another order. The module keeps CE# high
+3 clocks between frames (tCPH 18 ns), which `psram.sv` alone does not after a write.
 
 ## Rules learned on the board
 
@@ -109,6 +131,9 @@ simulation of **every** migrated core against the changed files:
 | ZX-Spectrum | `sim/tb_psram_sdram_zx.sh` |
 | Atari 800 | `sim/tb_psram_sdram.sh` |
 | C64 | `sim/tb_ram_bridge.sh`, `sim/tb_base_bram.sh`, `sim/tb_no_stall.sh` |
+| MSX | `rtl/ch96/sim/run_msx_psram.sh` |
+| SNES | `rtl/ch96/sim/run_snes_psram.sh` (needs a trace: `gen_testrom.py`, `ghdl_prep.sh`, `STIM_FILE` of `tb_snes_window`) |
+| this folder | `sim/tb_psram_pair.sv` (several `D_FWD`/`D_BACK`, `START_QPI`), `sim/tb_phase_probe.sv` (needs a `std_switch`, see PSRAMTest_Minimig_ch96) |
 
 To also check a reload (chips left in QPI mode by the previous core), set the model's
 `START_QPI = 1` with a `defparam` on each `aps6404l_model` instance.
